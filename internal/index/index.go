@@ -224,6 +224,29 @@ func (s *Store) Save(rel string, f *File) error {
 	return os.Rename(tmp, p)
 }
 
+// Head 只读索引头部，取出记录的文件长度与修改时间，供不加载整份索引的场合
+// 判断目标是否自上次记录后被改动。索引不存在时 ok 为 false 且不返回错误。
+func (s *Store) Head(rel string) (size uint64, mtime int64, ok bool, err error) {
+	fh, err := os.Open(s.target(rel))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, 0, false, nil
+	}
+	if err != nil {
+		return 0, 0, false, err
+	}
+	defer fh.Close()
+	var head [fixedHeader]byte
+	if _, err := io.ReadFull(fh, head[:]); err != nil {
+		return 0, 0, false, fmt.Errorf("索引损坏 %s: %w", rel, err)
+	}
+	if string(head[:8]) != indexMagic {
+		return 0, 0, false, fmt.Errorf("索引损坏 %s: 索引魔数不匹配", rel)
+	}
+	size = binary.LittleEndian.Uint64(head[sizeOffset:])
+	mtime = int64(binary.LittleEndian.Uint64(head[32:]))
+	return size, mtime, true, nil
+}
+
 // Size 只读取头部里的文件长度，不解码整份索引。
 func (s *Store) Size(rel string) (uint64, error) {
 	fh, err := os.Open(s.target(rel))

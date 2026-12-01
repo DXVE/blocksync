@@ -19,6 +19,10 @@ import (
 
 const copyChunk = 4 << 20
 
+// mtimeSlack 是判定「目标端更新」的时间容差。跨文件系统回写 mtime 会被向上取整
+// （exFAT 10ms、FAT 2s），目标时间恒略大于源端；容差内视为同时，避免每次同步都误报。
+const mtimeSlack = int64(2 * time.Second)
+
 // ConfirmMarker 命令行在等待确认时打印的标记行；界面据此判断需要弹确认框。
 // 两侧共用同一常量，避免一处改字导致确认流程失效。
 const ConfirmMarker = "需要确认后才会开始写入"
@@ -61,6 +65,14 @@ type Plan struct {
 	NewBytes       int64
 	ResizedFiles   int
 	ResizedBytes   int64
+	// TruncateFiles 目标端比源端更长、写入后会被截断的文件：这部分目标数据会丢失。
+	TruncateFiles int
+	TruncateBytes int64
+	// OverwriteFiles 目标自上次同步后被外部改动、本轮将被源端覆盖的文件。
+	// 判定与时间戳无关：目标是取「磁盘状态是否偏离它自己的索引」，因此保留时间戳、
+	// 时间精度截断、回拨 mtime 都绕不过去，方向写反时同样会落进这个计数。
+	OverwriteFiles int
+	OverwriteBytes int64
 	CompareFiles   int
 	DeleteFiles    int
 	DeleteBytes    int64
@@ -70,8 +82,12 @@ type Plan struct {
 // ErrCancelled 用户在确认阶段取消，未写入任何文件。
 var ErrCancelled = errors.New("已取消：未写入任何文件")
 
-// NeedsConfirm 首次同步或包含删除时才需要用户确认。
-func (p Plan) NeedsConfirm() bool { return p.FirstRun || p.DeleteFiles > 0 }
+// NeedsConfirm 首次同步、含删除、会截短目标，或目标被外部改过将被覆盖时才需要确认。
+// 最后一条是最容易被忽略的丢数据路径：目标上的改动会被源端盖掉，而仅凭文件大小
+// 与删除数看不出方向可能写反。
+func (p Plan) NeedsConfirm() bool {
+	return p.FirstRun || p.DeleteFiles > 0 || p.TruncateFiles > 0 || p.OverwriteFiles > 0
+}
 
 // Summary 生成给人看的计划摘要。
 func (p Plan) Summary() string {
@@ -88,6 +104,12 @@ func (p Plan) Summary() string {
 	}
 	if p.CompareFiles > 0 {
 		fmt.Fprintf(&b, "  需比对 %d 个文件（大小相同，写入量取决于块比对）\n", p.CompareFiles)
+	}
+	if p.TruncateFiles > 0 {
+		fmt.Fprintf(&b, "  截短 %d 个文件：目标端更大，写入后末尾 %s 会被丢弃\n", p.TruncateFiles, scan.FormatSize(uint64(p.TruncateBytes)))
+	}
+	if p.OverwriteFiles > 0 {
+		fmt.Fprintf(&b, "  %d 个文件的目标端自上次同步后被改动（共 %s）：本次会以源端为准覆盖，确认方向没有写反\n", p.OverwriteFiles, scan.FormatSize(uint64(p.OverwriteBytes)))
 	}
 	if p.DeleteFiles > 0 {
 		fmt.Fprintf(&b, "  删除 %d 个文件（共 %s）\n", p.DeleteFiles, scan.FormatSize(uint64(p.DeleteBytes)))
@@ -554,15 +576,42 @@ func ensureDistinct(srcPath, dstPath string) error {
 	return nil
 }
 
+// targetTouched 判断目标文件是否自上次同步后被外部改动：把磁盘上的现状与
+// 目标自己的索引比对——索引记录的是上一次写入后的长度与时间，二者不符即说明
+// 目标被动过，本轮写入会覆盖掉这些改动。不依赖时间戳谁更新，因此保留时间戳、
+// 时间精度截断、回拨 mtime 都绕不过去。
+// 索引缺失或损坏时退回「目标比源端更新」这一保守判断。
+func targetTouched(dstStore *index.Store, rel string, d scan.Entry, srcMtimeNano int64) bool {
+	size, mtime, ok, err := dstStore.Head(rel)
+	if err != nil || !ok {
+		return d.MtimeNano-srcMtimeNano > mtimeSlack
+	}
+	if size != uint64(d.Size) {
+		return true
+	}
+	return mtime != d.MtimeNano
+}
+
 // buildPlan 只按文件列表与元数据估算本次同步，不读取文件内容。
 func buildPlan(o Options, srcFiles []scan.Entry, dstMap map[string]scan.Entry, dels []scan.Entry, dstStore *index.Store) Plan {
 	p := Plan{Source: o.Source, Target: o.Target}
 	for _, f := range srcFiles {
 		d, ok := dstMap[scan.PathKey(f.Rel)]
+		// 目标被外部改过就会在本轮被源端覆盖，这与时间戳谁更新无关：
+		// 保留时间戳的复制工具、跨文件系统精度、回拨 mtime 都能让「目标更新」
+		// 判不出来，因此优先按「目标磁盘状态与它自己的索引不符」判定。
+		if ok && targetTouched(dstStore, f.Rel, d, f.MtimeNano) {
+			p.OverwriteFiles++
+			p.OverwriteBytes += f.Size
+		}
 		switch {
 		case !ok:
 			p.NewFiles++
 			p.NewBytes += f.Size
+		case d.Size > f.Size:
+			// 目标端更长：写入后按源长度截断，超出部分从目标丢失
+			p.TruncateFiles++
+			p.TruncateBytes += d.Size - f.Size
 		case d.Size != f.Size:
 			p.ResizedFiles++
 			p.ResizedBytes += f.Size

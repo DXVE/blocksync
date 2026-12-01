@@ -385,13 +385,13 @@ var excludeSample = []string{
 func seedExcludes(cfg *state.Config) bool {
 	changed := false
 	for _, p := range cfg.Profiles {
-		if p.LocalDir == "" || p.CarrierDir == "" {
+		if p.SrcDir == "" || p.DstDir == "" {
 			continue
 		}
-		if cfg.ExcludesFor(p.LocalDir, p.CarrierDir) != nil {
+		if cfg.ExcludesFor(p.SrcDir, p.DstDir) != nil {
 			continue
 		}
-		cfg.SetExcludes(p.LocalDir, p.CarrierDir, append([]string(nil), excludeSample...))
+		cfg.SetExcludes(p.SrcDir, p.DstDir, append([]string(nil), excludeSample...))
 		changed = true
 	}
 	return changed
@@ -463,6 +463,16 @@ func msgBox(text string, flags uint32) int {
 // currentDirs 返回界面上的输入、输出目录。
 func currentDirs() (string, string) {
 	return strings.TrimSpace(getText(hEditSrc)), strings.TrimSpace(getText(hEditDst))
+}
+
+// reversedFromMain 判断给定方向是否与主界面当前方向相反（同一对目录、首尾对调）。
+// 任一侧为空或不是同一对目录时返回 false。
+func reversedFromMain(src, dst string) bool {
+	curSrc, curDst := currentDirs()
+	if curSrc == "" || curDst == "" || src == "" || dst == "" {
+		return false
+	}
+	return state.SameDir(curSrc, dst) && state.SameDir(curDst, src)
 }
 
 // ensureExe 把内置主程序释放到临时目录，返回路径与清理函数。
@@ -1027,6 +1037,29 @@ func lockExists(dir string) bool {
 	return err == nil
 }
 
+// rememberDirs 把本次实际使用的方向写入生效方向；写失败不影响本次同步。
+// 方向是唯一的持久状态，界面启动、配置应用都只认它。
+func rememberDirs(src, dst string) {
+	cfg, err := state.LoadConfig()
+	if err != nil || cfg == nil {
+		return
+	}
+	if state.SameDirection(cfg.SrcDir, cfg.DstDir, src, dst) {
+		return
+	}
+	cfg.SrcDir, cfg.DstDir = src, dst
+	_ = state.SaveConfig(cfg)
+}
+
+// rememberCurrentDirs 读取两个目录框并把方向写回持久状态；任一侧为空时不写。
+func rememberCurrentDirs() {
+	src, dst := currentDirs()
+	if src == "" || dst == "" {
+		return
+	}
+	rememberDirs(src, dst)
+}
+
 // ---------- 执行 ----------
 
 func startRun(dry, verify, full, force, allowMass bool) {
@@ -1064,6 +1097,8 @@ func startRun(dry, verify, full, force, allowMass bool) {
 	}
 	lastSrc, lastDst = src, dst
 	lastDry, lastVerify, lastFull, lastForce, lastMass = dry, verify, full, force, allowMass
+	// 记下本次实际方向，供下次启动恢复，避免手动交换后在重启时被静默改回
+	rememberDirs(src, dst)
 
 	mu.Lock()
 	progCur, progTotal, progKnown = 0, 0, false
@@ -1575,8 +1610,8 @@ func cfgAddRow(i int, p state.Profile) {
 	it := lvItem{mask: lvifText, iItem: int32(i), iSubItem: 0, pszText: t}
 	pSendMessageW.Call(uintptr(hCfgList), lvmInsertItemW, 0, uintptr(unsafe.Pointer(&it)))
 	runtime.KeepAlive(t)
-	cfgSetSubItem(i, 1, p.LocalDir)
-	cfgSetSubItem(i, 2, p.CarrierDir)
+	cfgSetSubItem(i, 1, p.SrcDir)
+	cfgSetSubItem(i, 2, p.DstDir)
 }
 
 func cfgSetSubItem(row, col int, text string) {
@@ -1640,9 +1675,9 @@ func cfgFillForm(name string) {
 		return
 	}
 	setText(hCfgName, p.Name)
-	setText(hCfgSrc, p.LocalDir)
-	setText(hCfgDst, p.CarrierDir)
-	setText(hCfgEx, strings.Join(cfgDlgCfg.ExcludesFor(p.LocalDir, p.CarrierDir), "\r\n"))
+	setText(hCfgSrc, p.SrcDir)
+	setText(hCfgDst, p.DstDir)
+	setText(hCfgEx, strings.Join(cfgDlgCfg.ExcludesFor(p.SrcDir, p.DstDir), "\r\n"))
 }
 
 // cfgNewDraft 清空表单进入新建状态，列表取消选中。
@@ -1691,13 +1726,25 @@ func cfgSaveForm(owner syscall.Handle, applying bool) bool {
 	oldName := cfgDlgSel
 	oldSrc, oldDst := "", ""
 	if _, old := cfgDlgCfg.FindProfile(oldName); old != nil {
-		oldSrc, oldDst = old.LocalDir, old.CarrierDir
+		oldSrc, oldDst = old.SrcDir, old.DstDir
 	}
-	cfgDlgCfg.SetProfile(oldName, state.Profile{Name: name, LocalDir: src, CarrierDir: dst})
+	// 应用前核对方向：主界面已按反方向摆好目录时，应用会把同步方向整体翻转，
+	// 反向那一次会以另一侧为准覆盖当前侧，必须让用户显式确认。
+	if applying && reversedFromMain(src, dst) {
+		curSrc, curDst := currentDirs()
+		body := fmt.Sprintf("主界面当前方向：%s → %s\r\n该配置方向：%s → %s\r\n\r\n"+
+			"应用后会调换输入与输出，下一次同步将以「%s」为准覆盖「%s」。\r\n确认要应用这个反向的配置吗？",
+			curSrc, curDst, src, dst, src, dst)
+		if msgBoxOwner(owner, body, mbYesNo|mbIconWarning|mbDefButton2) != idYes {
+			return false
+		}
+	}
+	cfgDlgCfg.SetProfile(oldName, state.Profile{Name: name, SrcDir: src, DstDir: dst})
 	cfgDlgCfg.MigrateExcludes(oldSrc, oldDst, src, dst, name)
 	cfgDlgCfg.SetExcludes(src, dst, splitExcludeLines(exText))
+	// 生效方向与配置共存于同一份数据：应用即把方向切到该配置，只有一个真源。
 	if applying {
-		cfgDlgCfg.LocalDir, cfgDlgCfg.CarrierDir, cfgDlgCfg.ActiveProfile = src, dst, name
+		cfgDlgCfg.SrcDir, cfgDlgCfg.DstDir, cfgDlgCfg.ActiveProfile = src, dst, name
 	}
 	if err := state.SaveConfig(cfgDlgCfg); err != nil {
 		msgBoxOwner(owner, "保存失败："+err.Error(), mbOk|mbIconError)
@@ -1894,7 +1941,7 @@ func flushUI() {
 				body := "本次要删除的文件数超过安全上限，同步已中止，未写入任何文件。\r\n\r\n" +
 					hint + "\r\n\r\n" +
 					"请先确认输入、输出目录没有填反。确认后将继续执行删除，继续吗？"
-				if msgBox(body, mbYesNo|mbIconWarning) == idYes {
+				if msgBox(body, mbYesNo|mbIconWarning|mbDefButton2) == idYes {
 					startRun(lastDry, lastVerify, lastFull, lastForce, true)
 					return
 				}
@@ -1990,15 +2037,35 @@ func onCreate() {
 		if changed {
 			_ = state.SaveConfig(cfg)
 		}
-		// 回填当前生效目录；命令行 setup 改过目录时这里也能看到最新值
-		if cfg.LocalDir != "" {
-			setText(hEditSrc, cfg.LocalDir)
+		// 优先回填上次实际使用的方向（可能经过手动交换），其次才是生效配置的目录
+		src, dst := startupDirs(cfg)
+		if src != "" {
+			setText(hEditSrc, src)
 		}
-		if cfg.CarrierDir != "" {
-			setText(hEditDst, cfg.CarrierDir)
+		if dst != "" {
+			setText(hEditDst, dst)
 		}
 	}
 	pSetTimer.Call(uintptr(mainHwnd), timerID, 120, 0)
+}
+
+// startupDirs 返回界面启动时应回填的方向。方向是唯一的持久状态（Config.SrcDir/DstDir），
+// 界面显示、配置应用、实际运行都读写同一份，不存在第二处可能漂移的来源。
+// 目录已不存在时返回空串，避免回填出不存在的路径。
+func startupDirs(cfg *state.Config) (string, string) {
+	if cfg == nil || cfg.SrcDir == "" || cfg.DstDir == "" {
+		return "", ""
+	}
+	if !dirExists(cfg.SrcDir) || !dirExists(cfg.DstDir) {
+		return "", ""
+	}
+	return cfg.SrcDir, cfg.DstDir
+}
+
+// dirExists 判断路径是否为仍存在的目录。
+func dirExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
 }
 
 func wndProc(hwnd syscall.Handle, m uint32, wParam, lParam uintptr) uintptr {
@@ -2014,16 +2081,20 @@ func wndProc(hwnd syscall.Handle, m uint32, wParam, lParam uintptr) uintptr {
 			if d := browseFolder("选择输入目录"); d != "" {
 				setText(hEditSrc, d)
 			}
+			rememberCurrentDirs()
 			bringToFront(mainHwnd)
 		case idBDst:
 			if d := browseFolder("选择输出目录"); d != "" {
 				setText(hEditDst, d)
 			}
+			rememberCurrentDirs()
 			bringToFront(mainHwnd)
 		case idSwap:
 			a, b := getText(hEditSrc), getText(hEditDst)
 			setText(hEditSrc, b)
 			setText(hEditDst, a)
+			// 交换就是改变方向，立即写回唯一的方向状态，重启后保持
+			rememberDirs(strings.TrimSpace(b), strings.TrimSpace(a))
 			setText(hStatus, "已交换输入与输出目录")
 		case idSync, idDry:
 			if running {

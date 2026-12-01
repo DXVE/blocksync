@@ -1,6 +1,11 @@
 package state
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 // ExcludesForDir 让单目录命令按目录取到所属目录对的规则，不依赖配置项是否还在。
 func TestExcludesForDir(t *testing.T) {
@@ -59,7 +64,7 @@ func TestSetExcludesKeepsOtherPairs(t *testing.T) {
 
 func TestConfigRoundTrip(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", t.TempDir())
-	c := &Config{LocalDir: `C:\a`, CarrierDir: `E:\a`}
+	c := &Config{SrcDir: `C:\a`, DstDir: `E:\a`}
 	c.SetExcludes(`C:\a`, `E:\a`, []string{`\Recovery\`, `*\thumbs.db`})
 	if err := SaveConfig(c); err != nil {
 		t.Fatal(err)
@@ -75,26 +80,26 @@ func TestConfigRoundTrip(t *testing.T) {
 
 func TestSetProfileAddsUpdatesAndRenames(t *testing.T) {
 	c := &Config{ActiveProfile: "A"}
-	c.SetProfile("", Profile{Name: "A", LocalDir: `C:\a`, CarrierDir: `E:\a`})
-	if len(c.Profiles) != 1 || c.Profiles[0].LocalDir != `C:\a` {
+	c.SetProfile("", Profile{Name: "A", SrcDir: `C:\a`, DstDir: `E:\a`})
+	if len(c.Profiles) != 1 || c.Profiles[0].SrcDir != `C:\a` {
 		t.Fatalf("新增配置失败: %+v", c.Profiles)
 	}
 
-	c.SetProfile("A", Profile{Name: "B", LocalDir: `C:\b`, CarrierDir: `E:\b`})
+	c.SetProfile("A", Profile{Name: "B", SrcDir: `C:\b`, DstDir: `E:\b`})
 	if len(c.Profiles) != 1 || c.Profiles[0].Name != "B" || c.ActiveProfile != "B" {
 		t.Fatalf("改名后 profiles=%+v active=%q", c.Profiles, c.ActiveProfile)
 	}
 
-	c.SetProfile("B", Profile{Name: "B", LocalDir: `C:\c`, CarrierDir: `E:\c`})
-	if len(c.Profiles) != 1 || c.Profiles[0].LocalDir != `C:\c` {
+	c.SetProfile("B", Profile{Name: "B", SrcDir: `C:\c`, DstDir: `E:\c`})
+	if len(c.Profiles) != 1 || c.Profiles[0].SrcDir != `C:\c` {
 		t.Fatalf("同名保存应覆盖而不是新增: %+v", c.Profiles)
 	}
 }
 
 func TestDeleteProfileClearsActive(t *testing.T) {
 	c := &Config{}
-	c.SetProfile("", Profile{Name: "A", LocalDir: `C:\a`, CarrierDir: `E:\a`})
-	c.SetProfile("", Profile{Name: "B", LocalDir: `C:\b`, CarrierDir: `E:\b`})
+	c.SetProfile("", Profile{Name: "A", SrcDir: `C:\a`, DstDir: `E:\a`})
+	c.SetProfile("", Profile{Name: "B", SrcDir: `C:\b`, DstDir: `E:\b`})
 	c.ActiveProfile = "A"
 
 	if !c.DeleteProfile("a") {
@@ -113,8 +118,8 @@ func TestDeleteProfileClearsActive(t *testing.T) {
 
 func TestProfilePairInUseIgnoresSelf(t *testing.T) {
 	c := &Config{}
-	c.SetProfile("", Profile{Name: "A", LocalDir: `C:\a`, CarrierDir: `E:\a`})
-	c.SetProfile("", Profile{Name: "B", LocalDir: `C:\b`, CarrierDir: `E:\b`})
+	c.SetProfile("", Profile{Name: "A", SrcDir: `C:\a`, DstDir: `E:\a`})
+	c.SetProfile("", Profile{Name: "B", SrcDir: `C:\b`, DstDir: `E:\b`})
 
 	if !c.ProfilePairInUse(`E:\a`, `C:\a`, "B") {
 		t.Fatal("其它配置引用该目录对应命中")
@@ -147,14 +152,14 @@ func TestRemoveExcludes(t *testing.T) {
 }
 
 func TestEnsureProfileMigratesLegacyDirs(t *testing.T) {
-	c := &Config{LocalDir: `C:\a`, CarrierDir: `E:\a`}
+	c := &Config{SrcDir: `C:\a`, DstDir: `E:\a`}
 	if !c.EnsureProfile() {
 		t.Fatal("旧配置应生成默认配置")
 	}
 	if len(c.Profiles) != 1 || c.Profiles[0].Name != DefaultProfileName || c.ActiveProfile != DefaultProfileName {
 		t.Fatalf("迁移结果 profiles=%+v active=%q", c.Profiles, c.ActiveProfile)
 	}
-	if c.Profiles[0].LocalDir != `C:\a` || c.Profiles[0].CarrierDir != `E:\a` {
+	if c.Profiles[0].SrcDir != `C:\a` || c.Profiles[0].DstDir != `E:\a` {
 		t.Fatalf("迁移应沿用原目录: %+v", c.Profiles[0])
 	}
 	if c.EnsureProfile() {
@@ -178,7 +183,7 @@ func TestNextProfileNameSkipsTaken(t *testing.T) {
 		t.Fatalf("空配置应给出 配置1，实际 %q", got)
 	}
 	c.SetProfile("", Profile{Name: "配置1"})
-	c.SetProfile("", Profile{Name: "配置3", LocalDir: `C:\c`, CarrierDir: `E:\c`})
+	c.SetProfile("", Profile{Name: "配置3", SrcDir: `C:\c`, DstDir: `E:\c`})
 	if got := c.NextProfileName(); got != "配置2" {
 		t.Fatalf("应补空闲序号，实际 %q", got)
 	}
@@ -192,13 +197,18 @@ func TestNextProfileNameSkipsTaken(t *testing.T) {
 	}
 }
 
-func TestMatchProfileByPair(t *testing.T) {
+// 方向参与匹配：只差大小写与尾斜杠仍命中；首尾对调必须不命中，
+// 否则「方向无关匹配」会被误用于有方向的回填，导致方向静默翻转。
+func TestMatchProfileByDirection(t *testing.T) {
 	c := &Config{}
-	c.SetProfile("", Profile{Name: "A", LocalDir: `C:\a`, CarrierDir: `E:\a`})
-	c.SetProfile("", Profile{Name: "B", LocalDir: `C:\b`, CarrierDir: `F:\b`})
+	c.SetProfile("", Profile{Name: "A", SrcDir: `C:\a`, DstDir: `E:\a`})
+	c.SetProfile("", Profile{Name: "B", SrcDir: `C:\b`, DstDir: `F:\b`})
 
-	if got := c.MatchProfile(`e:\a`, `c:\a\`); got != "A" {
-		t.Fatalf("交换方向或大小写差异应命中同一配置，实际 %q", got)
+	if got := c.MatchProfile(`c:\a\`, `e:\a\`); got != "A" {
+		t.Fatalf("大小写与尾斜杠差异应命中同一配置，实际 %q", got)
+	}
+	if got := c.MatchProfile(`E:\a`, `C:\a`); got != "" {
+		t.Fatalf("首尾对调不应命中原配置，实际 %q", got)
 	}
 	if got := c.MatchProfile(`C:\b`, `F:\b`); got != "B" {
 		t.Fatalf("MatchProfile 命中第二条失败，实际 %q", got)
@@ -213,7 +223,7 @@ func TestMatchProfileByPair(t *testing.T) {
 
 func TestMigrateExcludesFollowsProfileDirs(t *testing.T) {
 	c := &Config{}
-	c.SetProfile("", Profile{Name: "A", LocalDir: `C:\a`, CarrierDir: `E:\a`})
+	c.SetProfile("", Profile{Name: "A", SrcDir: `C:\a`, DstDir: `E:\a`})
 	c.SetExcludes(`C:\a`, `E:\a`, []string{`\Cache\`})
 
 	c.MigrateExcludes(`C:\a`, `E:\a`, `D:\a`, `F:\a`, "A")
@@ -227,8 +237,8 @@ func TestMigrateExcludesFollowsProfileDirs(t *testing.T) {
 
 func TestMigrateExcludesKeepsRulesSharedByOtherProfile(t *testing.T) {
 	c := &Config{}
-	c.SetProfile("", Profile{Name: "A", LocalDir: `C:\a`, CarrierDir: `E:\a`})
-	c.SetProfile("", Profile{Name: "B", LocalDir: `C:\a`, CarrierDir: `E:\a`})
+	c.SetProfile("", Profile{Name: "A", SrcDir: `C:\a`, DstDir: `E:\a`})
+	c.SetProfile("", Profile{Name: "B", SrcDir: `C:\a`, DstDir: `E:\a`})
 	c.SetExcludes(`C:\a`, `E:\a`, []string{`\Cache\`})
 
 	c.MigrateExcludes(`C:\a`, `E:\a`, `D:\a`, `F:\a`, "A")
@@ -242,7 +252,7 @@ func TestMigrateExcludesKeepsRulesSharedByOtherProfile(t *testing.T) {
 
 func TestMigrateExcludesSkipsUnchangedPair(t *testing.T) {
 	c := &Config{}
-	c.SetProfile("", Profile{Name: "A", LocalDir: `C:\a`, CarrierDir: `E:\a`})
+	c.SetProfile("", Profile{Name: "A", SrcDir: `C:\a`, DstDir: `E:\a`})
 	c.SetExcludes(`C:\a`, `E:\a`, []string{`\Cache\`})
 
 	c.MigrateExcludes(`C:\a`, `E:\a`, `E:\a`, `C:\a`, "A")
@@ -254,8 +264,8 @@ func TestMigrateExcludesSkipsUnchangedPair(t *testing.T) {
 func TestConfigRoundTripKeepsProfiles(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	c := &Config{}
-	c.SetProfile("", Profile{Name: "工作", LocalDir: `C:\w`, CarrierDir: `E:\w`})
-	c.SetProfile("", Profile{Name: "备份", LocalDir: `C:\b`, CarrierDir: `F:\b`})
+	c.SetProfile("", Profile{Name: "工作", SrcDir: `C:\w`, DstDir: `E:\w`})
+	c.SetProfile("", Profile{Name: "备份", SrcDir: `C:\b`, DstDir: `F:\b`})
 	c.ActiveProfile = "备份"
 	c.SetExcludes(`C:\b`, `F:\b`, []string{`\Cache\`})
 
@@ -271,5 +281,85 @@ func TestConfigRoundTripKeepsProfiles(t *testing.T) {
 	}
 	if len(got.ExcludesFor(`F:\b`, `C:\b`)) != 1 {
 		t.Fatalf("排除规则应随配置一起保存: %+v", got.ExcludeSets)
+	}
+}
+
+// 旧版 localDir/carrierDir 结构读取时迁移到 srcDir/dstDir，重写后旧键消失。
+func TestLoadConfigMigratesLegacyDirs(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("LOCALAPPDATA", dir)
+	p := filepath.Join(dir, "blocksync", "config.json")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacy := `{
+  "localDir": "C:\\a",
+  "carrierDir": "E:\\a",
+  "profiles": [
+    {"name": "默认", "localDir": "C:\\a", "carrierDir": "E:\\a"}
+  ],
+  "activeProfile": "默认"
+}`
+	if err := os.WriteFile(p, []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SrcDir != `C:\a` || got.DstDir != `E:\a` {
+		t.Fatalf("生效方向应迁移，实际 src=%q dst=%q", got.SrcDir, got.DstDir)
+	}
+	if ps, pd := got.Profiles[0].SrcDir, got.Profiles[0].DstDir; ps != `C:\a` || pd != `E:\a` {
+		t.Fatalf("配置方向应迁移，实际 src=%q dst=%q", ps, pd)
+	}
+	if err := SaveConfig(got); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), `"localDir"`) || strings.Contains(string(b), `"carrierDir"`) {
+		t.Fatalf("保存后不应再出现旧键:\n%s", b)
+	}
+	if !strings.Contains(string(b), `"srcDir"`) || !strings.Contains(string(b), `"dstDir"`) {
+		t.Fatalf("保存后应以新键记录方向:\n%s", b)
+	}
+}
+
+// 方向判定：只比 src/dst 有序对应，交换即不同；缺一侧一律 false。
+func TestSameDirection(t *testing.T) {
+	cases := []struct {
+		s1, d1, s2, d2 string
+		want           bool
+	}{
+		{`C:\a`, `E:\a`, `c:\a\`, `e:\a\`, true},
+		{`C:\a`, `E:\a`, `E:\a`, `C:\a`, false},
+		{`C:\a`, `E:\a`, `C:\a`, `F:\a`, false},
+		{`C:\a`, ``, `C:\a`, `E:\a`, false},
+	}
+	for _, c := range cases {
+		if got := SameDirection(c.s1, c.d1, c.s2, c.d2); got != c.want {
+			t.Fatalf("SameDirection(%q,%q,%q,%q)=%v，期望 %v", c.s1, c.d1, c.s2, c.d2, got, c.want)
+		}
+	}
+}
+
+// 应用配置会把生效方向切到该配置；顺序变了就是方向变了，必须能被检出。
+func TestAppliedProfileChangesDirection(t *testing.T) {
+	c := &Config{SrcDir: `C:\a`, DstDir: `E:\a`}
+	c.SetProfile("", Profile{Name: "反向", SrcDir: `E:\a`, DstDir: `C:\a`})
+	var p *Profile
+	_, p = c.FindProfile("反向")
+	if p == nil {
+		t.Fatal("配置应存在")
+	}
+	if SameDirection(c.SrcDir, c.DstDir, p.SrcDir, p.DstDir) {
+		t.Fatal("方向不同的配置不应被判为同向")
+	}
+	c.SrcDir, c.DstDir = p.SrcDir, p.DstDir
+	if !SameDirection(c.SrcDir, c.DstDir, `E:\a`, `C:\a`) {
+		t.Fatalf("应用后生效方向应为 E→C，实际 %s→%s", c.SrcDir, c.DstDir)
 	}
 }

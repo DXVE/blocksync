@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"blocksync/internal/state"
 )
 
 // newTestLogEdit 创建与日志区同样式的只读多行编辑框，并装入空模型；用例锁在该 OS 线程上。
@@ -478,5 +480,100 @@ func TestLogQueueShowsRowThenCompletes(t *testing.T) {
 	}
 	if uintptr(logView.chars) != logLen() {
 		t.Fatalf("模型字符数 %d 与控件字符数 %d 不一致", logView.chars, logLen())
+	}
+}
+
+// 反向应用判定：同一对目录首尾对调才算反向；不同目录对或任一侧为空都不算。
+func TestReversedFromMain(t *testing.T) {
+	cases := []struct {
+		name     string
+		mainS    string
+		mainD    string
+		formS    string
+		formD    string
+		reversed bool
+	}{
+		{"首尾对调", `S:\codemove`, `C:\data`, `C:\data`, `S:\codemove`, true},
+		{"大小写与尾斜杠", `s:\codemove`, `C:\data`, `C:\data\`, `S:\codemove`, true},
+		{"方向一致", `S:\codemove`, `C:\data`, `S:\codemove`, `C:\data`, false},
+		{"不同目录对", `S:\a`, `C:\a`, `S:\b`, `C:\b`, false},
+		{"表单为空", ``, ``, `C:\data`, `S:\codemove`, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			defer setTestDirs(c.mainS, c.mainD)()
+			if got := reversedFromMain(c.formS, c.formD); got != c.reversed {
+				t.Fatalf("reversedFromMain(%q,%q) = %v，期望 %v", c.formS, c.formD, got, c.reversed)
+			}
+		})
+	}
+}
+
+// setTestDirs 用内存编辑框模拟主界面两个目录框；返回恢复函数。
+func setTestDirs(src, dst string) func() {
+	oldSrc, oldDst := hEditSrc, hEditDst
+	hEditSrc, hEditDst = newTestEdit(src), newTestEdit(dst)
+	return func() {
+		pDestroyWindow.Call(uintptr(hEditSrc))
+		pDestroyWindow.Call(uintptr(hEditDst))
+		hEditSrc, hEditDst = oldSrc, oldDst
+	}
+}
+
+// newTestEdit 创建一个单行编辑框并写入文本。
+func newTestEdit(text string) syscall.Handle {
+	hInst, _, _ := kernel32.NewProc("GetModuleHandleW").Call(0)
+	h, _, _ := pCreateWindowExW.Call(0, uintptr(unsafe.Pointer(u16("EDIT"))), uintptr(unsafe.Pointer(u16(text))),
+		wsPopup|esAutohscroll, 0, 0, 300, 24, 0, 0, hInst, 0)
+	return syscall.Handle(h)
+}
+
+// 上次运行方向存在且两侧目录都在时必须原样恢复，即使它不属于任何配置、
+// 且与生效配置方向相反——否则重启会把用户手动交换的方向静默改回。
+// 方向是唯一状态：启动时按 SrcDir→DstDir 原样回填，不存在第二条来源。
+func TestStartupDirsUsesConfigDirection(t *testing.T) {
+	root := t.TempDir()
+	a := filepath.Join(root, "a")
+	b := filepath.Join(root, "b")
+	for _, d := range []string{a, b} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := &state.Config{SrcDir: b, DstDir: a}
+	if gotS, gotD := startupDirs(cfg); gotS != b || gotD != a {
+		t.Fatalf("应按配置方向 %s→%s 回填，实际 %s→%s", b, a, gotS, gotD)
+	}
+}
+
+// 方向里的目录不存在时不回填，避免把失效路径塞进输入框。
+func TestStartupDirsEmptyWhenDirGone(t *testing.T) {
+	root := t.TempDir()
+	a := filepath.Join(root, "a")
+	b := filepath.Join(root, "b")
+	if err := os.MkdirAll(a, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gone := filepath.Join(root, "gone")
+	cfg := &state.Config{SrcDir: gone, DstDir: b}
+	if gotS, gotD := startupDirs(cfg); gotS != "" || gotD != "" {
+		t.Fatalf("目录不存在时不应回填，实际 %s→%s", gotS, gotD)
+	}
+}
+
+// 记录方向写的是生效方向本身，因为方向只有这一份状态。
+func TestRememberDirsWritesConfigDirection(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	cfg := &state.Config{SrcDir: `C:\a`, DstDir: `E:\a`}
+	if err := state.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	rememberDirs(`E:\a`, `C:\a`)
+	got, err := state.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SrcDir != `E:\a` || got.DstDir != `C:\a` {
+		t.Fatalf("应把方向写到生效字段，实际 src=%q dst=%q", got.SrcDir, got.DstDir)
 	}
 }

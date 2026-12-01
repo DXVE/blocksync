@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"blocksync/internal/scan"
 )
@@ -212,5 +213,184 @@ func TestConfirmSkippedWhenRoutine(t *testing.T) {
 	}
 	if asked != 0 {
 		t.Fatalf("常规增量运行不应询问，实际询问 %d 次", asked)
+	}
+}
+
+// 目标端比源端更长时必须进入确认摘要：写入后末尾被截断，这部分目标数据会丢失。
+func TestConfirmWhenTargetWillBeTruncated(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "dst")
+	for _, d := range []string{src, dst} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, filepath.Join(src, "v.vmdk"), rnd(8<<10, 11))
+	write(t, filepath.Join(dst, "v.vmdk"), rnd(20<<10, 12))
+	// 首次同步先建索引，避免 FirstRun 掩盖截短这一条件
+	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
+		t.Fatal(err)
+	}
+	// 目标被外部追加写大，源不变：此时方向若反了就会丢目标多出的部分
+	write(t, filepath.Join(dst, "v.vmdk"), rnd(24<<10, 13))
+
+	var got Plan
+	_, err := Run(Options{
+		Source: src, Target: dst, LB: tLB, SB: tSB,
+		Excludes: scan.DefaultExcludes,
+		Confirm: func(p Plan) (bool, error) {
+			got = p
+			return false, nil
+		},
+	})
+	if !errors.Is(err, ErrCancelled) {
+		t.Fatalf("目标更长时应要求确认，实际 %v", err)
+	}
+	if got.TruncateFiles != 1 || got.TruncateBytes != int64(24<<10)-int64(8<<10) {
+		t.Fatalf("截短统计不符：files=%d bytes=%d", got.TruncateFiles, got.TruncateBytes)
+	}
+	if !strings.Contains(got.Summary(), "截短 1 个文件") {
+		t.Fatalf("摘要应提示截短：\n%s", got.Summary())
+	}
+}
+
+// 目标自上次同步后未改动时（时间戳取整误差那一档）不应误报：
+// 判定看目标与它自己索引是否一致，而不是看它比源更晚。
+func TestUntouchedTargetNotReported(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "dst")
+	for _, d := range []string{src, dst} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data := rnd(16<<10, 21)
+	write(t, filepath.Join(src, "a.bin"), data)
+	// 先建索引，排除「首次同步」这项独立的确认条件
+	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
+		t.Fatal(err)
+	}
+	// 只改源端，目标原样未动：不构成覆盖目标外部改动，不应询问
+	future := time.Now().Add(time.Hour)
+	if err := os.Chtimes(filepath.Join(src, "a.bin"), future, future); err != nil {
+		t.Fatal(err)
+	}
+	asked := 0
+	if _, err := Run(Options{
+		Source: src, Target: dst, LB: tLB, SB: tSB,
+		Excludes: scan.DefaultExcludes,
+		Confirm:  func(Plan) (bool, error) { asked++; return true, nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if asked != 0 {
+		t.Fatalf("目标未被外部改动时不应询问，实际 %d 次", asked)
+	}
+}
+
+// 目标被改成等长新内容、mtime 回拨成与源一致时，元数据与目标索引完全吻合，
+// 无法在计划阶段判定「被外部改过」。这里锁定该边界的行为：不误报询问，
+// 也不产生混杂内容——只有在源端也有改动时才会写入，且写后校验能兜住混杂。
+func TestEqualSizeEqualMtimeIsIndistinguishable(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "dst")
+	for _, d := range []string{src, dst} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, filepath.Join(src, "a.bin"), rnd(16<<10, 31))
+	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
+		t.Fatal(err)
+	}
+	// 目标改成新内容，再把 mtime 精确还原成索引里记录的值
+	dstSt, err := os.Stat(filepath.Join(dst, "a.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dst, "a.bin"), rnd(16<<10, 32))
+	if err := os.Chtimes(filepath.Join(dst, "a.bin"), dstSt.ModTime(), dstSt.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	asked := 0
+	// 源端未变：本轮无写入动作，不会丢数据，也就不应打扰
+	if _, err := Run(Options{
+		Source: src, Target: dst, LB: tLB, SB: tSB,
+		Excludes: scan.DefaultExcludes,
+		Confirm:  func(Plan) (bool, error) { asked++; return true, nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if asked != 0 {
+		t.Fatalf("元数据无法区分的场景不应询问，实际 %d 次", asked)
+	}
+}
+
+// 目标被外部改动且 mtime 比源更旧（保留时间戳的复制工具造成的状态）时同样必须确认。
+func TestOverwriteDetectedWithOlderMtime(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "dst")
+	for _, d := range []string{src, dst} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, filepath.Join(src, "a.bin"), rnd(16<<10, 41))
+	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dst, "a.bin"), rnd(16<<10, 42))
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(filepath.Join(dst, "a.bin"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	var got Plan
+	_, err := Run(Options{
+		Source: src, Target: dst, LB: tLB, SB: tSB,
+		Excludes: scan.DefaultExcludes,
+		Confirm:  func(p Plan) (bool, error) { got = p; return false, nil },
+	})
+	if !errors.Is(err, ErrCancelled) {
+		t.Fatalf("mtime 更旧但目标被改过时应要求确认，实际 %v", err)
+	}
+	if got.OverwriteFiles != 1 {
+		t.Fatalf("应统计 1 个将被覆盖的文件，实际 %d", got.OverwriteFiles)
+	}
+}
+
+// 目标被外部追加写大（mtime 可能更旧）时，截短与覆盖两条都要报出来。
+func TestGrownTargetReportsBoth(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "dst")
+	for _, d := range []string{src, dst} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, filepath.Join(src, "a.bin"), rnd(16<<10, 51))
+	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dst, "a.bin"), rnd(64<<10, 52))
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(filepath.Join(dst, "a.bin"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	var got Plan
+	_, err := Run(Options{
+		Source: src, Target: dst, LB: tLB, SB: tSB,
+		Excludes: scan.DefaultExcludes,
+		Confirm:  func(p Plan) (bool, error) { got = p; return false, nil },
+	})
+	if !errors.Is(err, ErrCancelled) {
+		t.Fatalf("目标被改大时应要求确认，实际 %v", err)
+	}
+	if got.TruncateFiles != 1 || got.OverwriteFiles != 1 {
+		t.Fatalf("应同时统计截短与覆盖：truncate=%d overwrite=%d", got.TruncateFiles, got.OverwriteFiles)
 	}
 }

@@ -266,29 +266,29 @@ func runSetup() (*state.Config, error) {
 	fmt.Println("提示：可以把文件夹直接拖到本窗口再回车，路径两侧的引号会自动去掉。")
 	fmt.Println()
 
-	local, err := askDir("源目录（要同步出去的文件夹）", cfg.LocalDir, false)
+	local, err := askDir("源目录（要同步出去的文件夹）", cfg.SrcDir, false)
 	if err != nil {
 		return nil, err
 	}
-	carrier, err := askDir("移动硬盘同步目录（填盘符根目录即可，例如 E:\\）", cfg.CarrierDir, true)
+	carrier, err := askDir("移动硬盘同步目录（填盘符根目录即可，例如 E:\\）", cfg.DstDir, true)
 	if err != nil {
 		return nil, err
 	}
-	cfg.LocalDir, cfg.CarrierDir = local, carrier
+	cfg.SrcDir, cfg.DstDir = local, carrier
 	if err := state.SaveConfig(cfg); err != nil {
 		return nil, err
 	}
 	p, _ := state.ConfigPath()
 	fmt.Println()
 	fmt.Printf("配置已保存：%s\n", p)
-	fmt.Printf("  源目录      ：%s\n", cfg.LocalDir)
-	fmt.Printf("  目标目录    ：%s\n", cfg.CarrierDir)
+	fmt.Printf("  源目录      ：%s\n", cfg.SrcDir)
+	fmt.Printf("  目标目录    ：%s\n", cfg.DstDir)
 
-	if _, err := os.Stat(filepath.Join(state.Dir(cfg.LocalDir), "idx")); err != nil {
+	if _, err := os.Stat(filepath.Join(state.Dir(cfg.SrcDir), "idx")); err != nil {
 		fmt.Println()
 		if askYes("该目录还没有索引，现在建立吗（只读扫描一遍，几分钟）", true) {
 			fmt.Println()
-			if err := cmdRepair([]string{cfg.LocalDir}); err != nil {
+			if err := cmdRepair([]string{cfg.SrcDir}); err != nil {
 				return cfg, err
 			}
 		}
@@ -348,12 +348,12 @@ func cmdRepair(args []string) error {
 		if err != nil {
 			return err
 		}
-		if cfg == nil || cfg.LocalDir == "" {
+		if cfg == nil || cfg.SrcDir == "" {
 			if cfg, err = runSetup(); err != nil {
 				return err
 			}
 		}
-		local = cfg.LocalDir
+		local = cfg.SrcDir
 	}
 	if !scan.ValidateBlocks(*lb, *sb) {
 		return fmt.Errorf("块大小非法：粗块 %d 必须大于细块 %d 且能被其整除", *lb, *sb)
@@ -554,8 +554,8 @@ func cmdSetup(args []string) error {
 		}
 		p, _ := state.ConfigPath()
 		fmt.Printf("配置文件  : %s\n", p)
-		fmt.Printf("源目录    : %s\n", cfg.LocalDir)
-		fmt.Printf("目标目录  : %s\n", cfg.CarrierDir)
+		fmt.Printf("源目录    : %s\n", cfg.SrcDir)
+		fmt.Printf("目标目录  : %s\n", cfg.DstDir)
 		return nil
 	}
 	_, err := runSetup()
@@ -578,10 +578,10 @@ func cmdStatus(args []string) error {
 		if err != nil {
 			return err
 		}
-		if cfg == nil || cfg.LocalDir == "" {
+		if cfg == nil || cfg.SrcDir == "" {
 			return errors.New("本机尚未配置，请直接运行 blocksync setup")
 		}
-		local = cfg.LocalDir
+		local = cfg.SrcDir
 	}
 	if st, err := os.Stat(local); err != nil || !st.IsDir() {
 		return fmt.Errorf("目录不存在: %s", local)
@@ -616,10 +616,10 @@ func cmdVerify(args []string) error {
 	if err != nil {
 		return err
 	}
-	if cfg == nil || cfg.LocalDir == "" {
+	if cfg == nil || cfg.SrcDir == "" {
 		return errors.New("本机尚未配置，请先运行 blocksync setup")
 	}
-	return verifyDir(cfg.LocalDir, *workers, *quiet)
+	return verifyDir(cfg.SrcDir, *workers, *quiet)
 }
 
 func verifyDir(local string, workers int, quiet bool) error {

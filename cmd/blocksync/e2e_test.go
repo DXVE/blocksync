@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"blocksync/internal/mirror"
 	"blocksync/internal/state"
@@ -359,7 +360,7 @@ func TestPairExcludesConsistentAcrossCommands(t *testing.T) {
 	writeFile(t, filepath.Join(a, "keep.txt"), []byte("keep"))
 	writeFile(t, filepath.Join(a, "cache.tmp"), []byte("cached"))
 
-	cfg := &state.Config{LocalDir: a, CarrierDir: b}
+	cfg := &state.Config{SrcDir: a, DstDir: b}
 	cfg.SetExcludes(a, b, []string{"*.tmp"})
 	if err := state.SaveConfig(cfg); err != nil {
 		t.Fatal(err)
@@ -387,7 +388,7 @@ func TestVerifyIgnoresIndexesOfExcludedFiles(t *testing.T) {
 	// 先用无排除规则的配置建立索引（cache.tmp 也会建）
 	run(t, "sync", a, b, "--yes", testLBArg, testSBArg)
 
-	cfg := &state.Config{LocalDir: a, CarrierDir: b}
+	cfg := &state.Config{SrcDir: a, DstDir: b}
 	cfg.SetExcludes(a, b, []string{"*.tmp"})
 	if err := state.SaveConfig(cfg); err != nil {
 		t.Fatal(err)
@@ -469,4 +470,136 @@ func TestLogFileCapturesBothStreams(t *testing.T) {
 	if !strings.Contains(string(data), "blocksync ") {
 		t.Fatalf("日志文件应包含标准输出里的版本行，实际内容:\n%s", data)
 	}
+}
+
+// 回归：目标端同名文件更新时（同长度）镜像会整片覆盖，必须停下等确认，
+// 且取消后目标数据一个字节都不能被改动。
+func TestStaleSourceOverNewerTargetRequiresConfirm(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	_, a, b := setup(t)
+
+	writeFile(t, filepath.Join(a, "vmware.log"), rnd(40*1024, 71))
+	run(t, "sync", a, b, "--yes", testLBArg, testSBArg)
+
+	// 目标端被外部更新（同长度、新 mtime），源端保持旧内容
+	newer := rnd(40*1024, 72)
+	writeFile(t, filepath.Join(b, "vmware.log"), newer)
+	future := time.Now().Add(2 * time.Hour)
+	if err := os.Chtimes(filepath.Join(b, "vmware.log"), future, future); err != nil {
+		t.Fatal(err)
+	}
+
+	// 无交互输入：必须停在确认，退出码非零
+	out := runExpectFail(t, "sync", a, b, testLBArg, testSBArg)
+	if !strings.Contains(out, mirror.ConfirmMarker) {
+		t.Fatalf("目标更新时应要求确认，实际:\n%s", out)
+	}
+	if !strings.Contains(out, "自上次同步后被改动") {
+		t.Fatalf("摘要应点名目标被外部改动，实际:\n%s", out)
+	}
+	// 取消后目标内容必须原样保留
+	if got, err := os.ReadFile(filepath.Join(b, "vmware.log")); err != nil || !bytes.Equal(got, newer) {
+		t.Fatalf("取消后目标不应被改动: err=%v", err)
+	}
+}
+
+// 回归：目标端更长时截短同样必须确认，取消后目标长度与内容都不变。
+func TestTargetTruncationRequiresConfirm(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	_, a, b := setup(t)
+
+	writeFile(t, filepath.Join(a, "disk.vmdk"), rnd(20*1024, 81))
+	run(t, "sync", a, b, "--yes", testLBArg, testSBArg)
+
+	grown := rnd(60*1024, 82)
+	writeFile(t, filepath.Join(b, "disk.vmdk"), grown)
+	future := time.Now().Add(2 * time.Hour)
+	if err := os.Chtimes(filepath.Join(b, "disk.vmdk"), future, future); err != nil {
+		t.Fatal(err)
+	}
+
+	out := runExpectFail(t, "sync", a, b, testLBArg, testSBArg)
+	if !strings.Contains(out, "截短 1 个文件") {
+		t.Fatalf("摘要应提示截短，实际:\n%s", out)
+	}
+	if got, err := os.ReadFile(filepath.Join(b, "disk.vmdk")); err != nil || !bytes.Equal(got, grown) {
+		t.Fatalf("取消后目标不应被截断: err=%v len=%d", err, len(got))
+	}
+}
+
+// 确认后以源端为准：目标被覆盖并被截到源长度，这是镜像语义的既定行为。
+func TestConfirmThenOverwriteFollowsMirrorSemantics(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	_, a, b := setup(t)
+
+	writeFile(t, filepath.Join(a, "disk.vmdk"), rnd(20*1024, 91))
+	run(t, "sync", a, b, "--yes", testLBArg, testSBArg)
+	writeFile(t, filepath.Join(b, "disk.vmdk"), rnd(60*1024, 92))
+	future := time.Now().Add(2 * time.Hour)
+	if err := os.Chtimes(filepath.Join(b, "disk.vmdk"), future, future); err != nil {
+		t.Fatal(err)
+	}
+
+	// 确认通过
+	cmd := exec.Command(bin, "sync", a, b, testLBArg, testSBArg)
+	cmd.Stdin = strings.NewReader("y\n")
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("确认后应继续执行: %v\n%s", err, buf.String())
+	}
+	assertTreesEqual(t, a, b)
+}
+
+// 回归：目标被外部改动、但 mtime 比源更旧（保时间戳工具造成的状态）时，
+// 覆盖目标必须先确认，取消后目标不得被改写。
+func TestOverwriteTargetWithOlderMtimeRequiresConfirm(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	_, a, b := setup(t)
+
+	writeFile(t, filepath.Join(a, "a.bin"), rnd(40000, 101))
+	run(t, "sync", a, b, "--yes", testLBArg, testSBArg)
+
+	newerContent := rnd(40000, 102)
+	writeFile(t, filepath.Join(b, "a.bin"), newerContent)
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(filepath.Join(b, "a.bin"), old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	out := runExpectFail(t, "sync", a, b, testLBArg, testSBArg)
+	if !strings.Contains(out, "自上次同步后被改动") {
+		t.Fatalf("摘要应点名目标被外部改动，实际:\n%s", out)
+	}
+	if got, err := os.ReadFile(filepath.Join(b, "a.bin")); err != nil || !bytes.Equal(got, newerContent) {
+		t.Fatalf("取消后目标不应被改动: err=%v", err)
+	}
+}
+
+// 回归：双向交替、每次都由更新的那一侧作源，不得产生任何确认打扰。
+func TestPingPongStaysSilent(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	_, a, b := setup(t)
+
+	for i := 0; i < 3; i++ {
+		writeFile(t, filepath.Join(a, fmt.Sprintf("f%d.bin", i)), rnd(20000, int64(110+i)))
+	}
+	run(t, "sync", a, b, "--yes", testLBArg, testSBArg)
+
+	for round := 0; round < 3; round++ {
+		// 在 a 侧改，a -> b
+		writeFile(t, filepath.Join(a, "f0.bin"), rnd(20000, int64(200+round)))
+		out := run(t, "sync", a, b, testLBArg, testSBArg)
+		if strings.Contains(out, mirror.ConfirmMarker) {
+			t.Fatalf("第 %d 轮 a->b 不应要求确认:\n%s", round, out)
+		}
+		// 在 b 侧改，b -> a
+		writeFile(t, filepath.Join(b, "f1.bin"), rnd(20000, int64(300+round)))
+		out = run(t, "sync", b, a, testLBArg, testSBArg)
+		if strings.Contains(out, mirror.ConfirmMarker) {
+			t.Fatalf("第 %d 轮 b->a 不应要求确认:\n%s", round, out)
+		}
+	}
+	assertTreesEqual(t, a, b)
 }

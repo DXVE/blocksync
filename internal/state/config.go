@@ -13,13 +13,17 @@ import (
 )
 
 // Config 本机运行所需的路径、按目录对保存的排除规则与具名配置。
-// LocalDir/CarrierDir 始终表示当前生效的一对目录，命令行同步只读取它们。
+// SrcDir/DstDir 是当前生效的同步方向，有序：SrcDir 为输入、DstDir 为输出。
 type Config struct {
-	LocalDir      string       `json:"localDir"`
-	CarrierDir    string       `json:"carrierDir"`
+	SrcDir        string       `json:"srcDir"`
+	DstDir        string       `json:"dstDir"`
 	ExcludeSets   []ExcludeSet `json:"excludeSets,omitempty"`
 	Profiles      []Profile    `json:"profiles,omitempty"`
 	ActiveProfile string       `json:"activeProfile,omitempty"`
+
+	// 旧版按 localDir/carrierDir 存放方向，只用于读取时迁移，保存后不再写出。
+	LegacyLocalDir   string `json:"localDir,omitempty"`
+	LegacyCarrierDir string `json:"carrierDir,omitempty"`
 }
 
 // ExcludeSet 一组目录对的排除规则；方向无关，A/B 交换后仍是同一组。
@@ -29,11 +33,24 @@ type ExcludeSet struct {
 	Excludes []string `json:"excludes"`
 }
 
-// Profile 一组具名的输入/输出目录；排除规则不重复存放，按目录对取自 ExcludeSets。
+// Profile 一组具名的输入/输出目录，方向有序：SrcDir 为输入、DstDir 为输出。
+// 排除规则不重复存放，按目录对取自 ExcludeSets。
 type Profile struct {
-	Name       string `json:"name"`
-	LocalDir   string `json:"localDir"`
-	CarrierDir string `json:"carrierDir"`
+	Name   string `json:"name"`
+	SrcDir string `json:"srcDir"`
+	DstDir string `json:"dstDir"`
+
+	// 旧版字段，只用于读取时迁移。
+	LegacyLocalDir   string `json:"localDir,omitempty"`
+	LegacyCarrierDir string `json:"carrierDir,omitempty"`
+}
+
+// dirs 返回配置的有效方向，旧字段存在时以它为准（尚未迁移的配置）。
+func (p Profile) dirs() (string, string) {
+	if p.SrcDir == "" && p.DstDir == "" {
+		return p.LegacyLocalDir, p.LegacyCarrierDir
+	}
+	return p.SrcDir, p.DstDir
 }
 
 // DefaultProfileName 无配置的旧版配置迁移时生成的配置名称。
@@ -56,13 +73,16 @@ func (c *Config) FindProfile(name string) (int, *Profile) {
 	return -1, nil
 }
 
-// MatchProfile 返回目录对（无序）对应的配置名称；没有匹配时返回空串。
-func (c *Config) MatchProfile(a, b string) string {
-	if c == nil || a == "" || b == "" {
+// MatchProfile 返回与给定方向一致的配置名称；没有匹配时返回空串。
+// 方向参与匹配：Src→Dst 只在配置方向相同时命中，反方向不命中，
+// 避免「方向无关匹配」被用来做有方向的回填。
+func (c *Config) MatchProfile(src, dst string) string {
+	if c == nil || src == "" || dst == "" {
 		return ""
 	}
 	for _, p := range c.Profiles {
-		if SamePair(p.LocalDir, p.CarrierDir, a, b) {
+		ps, pd := p.dirs()
+		if SameDirection(ps, pd, src, dst) {
 			return p.Name
 		}
 	}
@@ -122,7 +142,8 @@ func (c *Config) ProfilePairInUse(a, b, exceptName string) bool {
 		if strings.EqualFold(strings.TrimSpace(p.Name), strings.TrimSpace(exceptName)) {
 			continue
 		}
-		if SamePair(p.LocalDir, p.CarrierDir, a, b) {
+		ps, pd := p.dirs()
+		if SamePair(ps, pd, a, b) {
 			return true
 		}
 	}
@@ -169,10 +190,10 @@ func (c *Config) EnsureProfile() bool {
 		return false
 	}
 	if len(c.Profiles) == 0 {
-		if c.LocalDir == "" && c.CarrierDir == "" {
+		if c.SrcDir == "" && c.DstDir == "" {
 			return false
 		}
-		c.Profiles = append(c.Profiles, Profile{Name: DefaultProfileName, LocalDir: c.LocalDir, CarrierDir: c.CarrierDir})
+		c.Profiles = append(c.Profiles, Profile{Name: DefaultProfileName, SrcDir: c.SrcDir, DstDir: c.DstDir})
 		c.ActiveProfile = DefaultProfileName
 		return true
 	}
@@ -218,6 +239,15 @@ func SamePair(a1, b1, a2, b2 string) bool {
 	x1, y1 := pairKeys(a1, b1)
 	x2, y2 := pairKeys(a2, b2)
 	return x1 == x2 && y1 == y2
+}
+
+// SameDirection 判断两个方向是否完全相同：输入对输入、输出对输出。
+// 与 SamePair 的区别是不接受交换，用于需要区分方向的场合。
+func SameDirection(src1, dst1, src2, dst2 string) bool {
+	if src1 == "" || dst1 == "" || src2 == "" || dst2 == "" {
+		return false
+	}
+	return normalizeDir(src1) == normalizeDir(src2) && normalizeDir(dst1) == normalizeDir(dst2)
 }
 
 // ExcludesFor 返回目录对的排除规则；未登记或任一侧为空时返回 nil。
@@ -320,10 +350,30 @@ func LoadConfig() (*Config, error) {
 	if err := json.Unmarshal(b, c); err != nil {
 		return nil, fmt.Errorf("配置文件解析失败 %s: %w", p, err)
 	}
+	c.migrateLegacyDirs()
 	return c, nil
 }
 
+// migrateLegacyDirs 把旧版 localDir/carrierDir 迁到 srcDir/dstDir 后清空旧字段。
+// 保存时会重新写盘，旧键随之消失；每次读取都幂等。
+func (c *Config) migrateLegacyDirs() {
+	if c.SrcDir == "" && c.DstDir == "" {
+		c.SrcDir, c.DstDir = c.LegacyLocalDir, c.LegacyCarrierDir
+	}
+	c.LegacyLocalDir, c.LegacyCarrierDir = "", ""
+	for i := range c.Profiles {
+		ps, pd := c.Profiles[i].dirs()
+		c.Profiles[i].SrcDir, c.Profiles[i].DstDir = ps, pd
+		c.Profiles[i].LegacyLocalDir, c.Profiles[i].LegacyCarrierDir = "", ""
+	}
+}
+
+// SaveConfig 原子写盘；写入前先清空旧版方向字段，保证文件里只有一套方向。
 func SaveConfig(c *Config) error {
+	c.LegacyLocalDir, c.LegacyCarrierDir = "", ""
+	for i := range c.Profiles {
+		c.Profiles[i].LegacyLocalDir, c.Profiles[i].LegacyCarrierDir = "", ""
+	}
 	p, err := ConfigPath()
 	if err != nil {
 		return err
