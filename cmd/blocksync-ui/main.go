@@ -1219,7 +1219,8 @@ func startRun(dry, verify, full, force, allowMass bool) {
 					body = fmt.Sprintf("输入目录：%s\n输出目录：%s", src, dst)
 				}
 				answer := "n\n"
-				if msgBox(body+"\n\n确认继续吗？", mbYesNo|mbIconWarning) == idYes {
+				// 与命令行确认口径一致：默认否，回车不会误放行危险写入
+				if msgBox(body+"\n\n确认继续吗？", mbYesNo|mbIconWarning|mbDefButton2) == idYes {
 					answer = "y\n"
 				}
 				_, _ = inW.Write([]byte(answer))

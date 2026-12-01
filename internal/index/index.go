@@ -242,6 +242,9 @@ func (s *Store) Head(rel string) (size uint64, mtime int64, ok bool, err error) 
 	if string(head[:8]) != indexMagic {
 		return 0, 0, false, fmt.Errorf("索引损坏 %s: 索引魔数不匹配", rel)
 	}
+	if ver := binary.LittleEndian.Uint32(head[8:]); ver != indexVersion {
+		return 0, 0, false, fmt.Errorf("索引损坏 %s: 不支持的索引版本 %d", rel, ver)
+	}
 	size = binary.LittleEndian.Uint64(head[sizeOffset:])
 	mtime = int64(binary.LittleEndian.Uint64(head[32:]))
 	return size, mtime, true, nil
@@ -260,6 +263,9 @@ func (s *Store) Size(rel string) (uint64, error) {
 	}
 	if string(head[:8]) != indexMagic {
 		return 0, fmt.Errorf("索引损坏 %s: 索引魔数不匹配", rel)
+	}
+	if ver := binary.LittleEndian.Uint32(head[8:]); ver != indexVersion {
+		return 0, fmt.Errorf("索引损坏 %s: 不支持的索引版本 %d", rel, ver)
 	}
 	return binary.LittleEndian.Uint64(head[sizeOffset:]), nil
 }

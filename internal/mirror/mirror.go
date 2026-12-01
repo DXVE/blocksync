@@ -73,20 +73,25 @@ type Plan struct {
 	// 时间精度截断、回拨 mtime 都绕不过去，方向写反时同样会落进这个计数。
 	OverwriteFiles int
 	OverwriteBytes int64
-	CompareFiles   int
-	DeleteFiles    int
-	DeleteBytes    int64
-	FirstRun       bool
+	// ReversedDirs 汇总判定：输入目录的最新修改时间早于输出目录。正常方向源端应更新，
+	// 整体反过来多半是方向写反；与逐文件判定互补，兜住时间戳被保留等逐文件判不出的场合。
+	ReversedDirs bool
+	SrcLatest    int64
+	DstLatest    int64
+	CompareFiles int
+	DeleteFiles  int
+	DeleteBytes  int64
+	FirstRun     bool
 }
 
 // ErrCancelled 用户在确认阶段取消，未写入任何文件。
 var ErrCancelled = errors.New("已取消：未写入任何文件")
 
-// NeedsConfirm 首次同步、含删除、会截短目标，或目标被外部改过将被覆盖时才需要确认。
-// 最后一条是最容易被忽略的丢数据路径：目标上的改动会被源端盖掉，而仅凭文件大小
-// 与删除数看不出方向可能写反。
+// NeedsConfirm 首次同步、含删除、会截短目标、目标被外部改过将被覆盖，
+// 或输入目录整体比输出目录旧时才需要确认。后两条是最容易被忽略的丢数据路径：
+// 目标上的改动会被源端盖掉，而仅凭文件大小与删除数看不出方向可能写反。
 func (p Plan) NeedsConfirm() bool {
-	return p.FirstRun || p.DeleteFiles > 0 || p.TruncateFiles > 0 || p.OverwriteFiles > 0
+	return p.FirstRun || p.DeleteFiles > 0 || p.TruncateFiles > 0 || p.OverwriteFiles > 0 || p.ReversedDirs
 }
 
 // Summary 生成给人看的计划摘要。
@@ -110,6 +115,10 @@ func (p Plan) Summary() string {
 	}
 	if p.OverwriteFiles > 0 {
 		fmt.Fprintf(&b, "  %d 个文件的目标端自上次同步后被改动（共 %s）：本次会以源端为准覆盖，确认方向没有写反\n", p.OverwriteFiles, scan.FormatSize(uint64(p.OverwriteBytes)))
+	}
+	if p.ReversedDirs {
+		fmt.Fprintf(&b, "  输入目录最新修改时间（%s）早于输出目录（%s）：正常方向输入应更新，请确认方向没有写反\n",
+			formatTime(p.SrcLatest), formatTime(p.DstLatest))
 	}
 	if p.DeleteFiles > 0 {
 		fmt.Fprintf(&b, "  删除 %d 个文件（共 %s）\n", p.DeleteFiles, scan.FormatSize(uint64(p.DeleteBytes)))
@@ -592,6 +601,14 @@ func targetTouched(dstStore *index.Store, rel string, d scan.Entry, srcMtimeNano
 	return mtime != d.MtimeNano
 }
 
+// formatTime 把纳秒时间戳转成摘要里显示的时刻；零值说明该侧没有文件。
+func formatTime(n int64) string {
+	if n == 0 {
+		return "（无文件）"
+	}
+	return time.Unix(0, n).Format("2006-01-02 15:04:05")
+}
+
 // buildPlan 只按文件列表与元数据估算本次同步，不读取文件内容。
 func buildPlan(o Options, srcFiles []scan.Entry, dstMap map[string]scan.Entry, dels []scan.Entry, dstStore *index.Store) Plan {
 	p := Plan{Source: o.Source, Target: o.Target}
@@ -623,6 +640,21 @@ func buildPlan(o Options, srcFiles []scan.Entry, dstMap map[string]scan.Entry, d
 		p.DeleteBytes += f.Size
 	}
 	p.DeleteFiles = len(dels)
+	// 汇总方向判定：正常方向下源端最新修改时间应不早于目标端，容差内视为同时；
+	// 整体反过来多半是方向写反，即使逐文件判定全部安静也要拦下来确认
+	var srcLatest, dstLatest int64
+	for _, f := range srcFiles {
+		if f.MtimeNano > srcLatest {
+			srcLatest = f.MtimeNano
+		}
+	}
+	for _, d := range dstMap {
+		if d.MtimeNano > dstLatest {
+			dstLatest = d.MtimeNano
+		}
+	}
+	p.SrcLatest, p.DstLatest = srcLatest, dstLatest
+	p.ReversedDirs = dstLatest-srcLatest > mtimeSlack
 	if _, err := os.Stat(dstStore.Root()); errors.Is(err, os.ErrNotExist) {
 		p.FirstRun = true
 	}
