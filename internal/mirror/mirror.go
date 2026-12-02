@@ -123,6 +123,10 @@ func (p Plan) Summary() string {
 	if p.DeleteFiles > 0 {
 		fmt.Fprintf(&b, "  删除 %d 个文件（共 %s）\n", p.DeleteFiles, scan.FormatSize(uint64(p.DeleteBytes)))
 	}
+	// 总量汇总行：界面确认框只引用这一行，其余明细留在日志区。
+	// 改动数不与新增重复计数（每个源文件只落在一个分类里），需比对的文件本轮未必真的写入，故用「预计」。
+	fmt.Fprintf(&b, "预计新增 %d 个文件，改动 %d 个文件，删除 %d 个文件\n",
+		p.NewFiles, p.ResizedFiles+p.TruncateFiles+p.CompareFiles, p.DeleteFiles)
 	return b.String()
 }
 

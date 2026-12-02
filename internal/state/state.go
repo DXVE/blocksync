@@ -26,7 +26,7 @@ func Lock(local string, force bool) (func(), error) {
 	f, err := mk()
 	if err != nil {
 		if !force {
-			return nil, fmt.Errorf("目录正被另一个 blocksync 进程使用（%s）。确认无其他实例后可加 --force", p)
+			return nil, fmt.Errorf("目录正被另一个 blocksync 进程使用（%s）。确认无其他实例后可加 --force 重试", p)
 		}
 		_ = os.Remove(p)
 		if f, err = mk(); err != nil {

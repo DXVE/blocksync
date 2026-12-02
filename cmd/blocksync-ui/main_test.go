@@ -196,6 +196,36 @@ func TestMassDeleteHint(t *testing.T) {
 	}
 }
 
+// 确认框正文只保留方向提醒与总量统计；汇总行缺失时省略统计行，不阻断确认流程。
+func TestConfirmDlgBody(t *testing.T) {
+	lines := []string{
+		"输入：A",
+		"准备从 A 同步到 B",
+		"  截短 1 个文件：目标端更大，写入后末尾 1.7 GiB 会被丢弃",
+		"预计新增 3 个文件，改动 6 个文件，删除 2 个文件",
+	}
+	got := confirmDlgBody(`D:\工作资料\项目文件`, `E:\备份\项目文件`, lines)
+	want := "准备从 D:\\工作资料\\项目文件\n同步到 E:\\备份\\项目文件\n\n" +
+		"当前同步为镜像模式，请确认方向正确\n预计新增 3 个文件，改动 6 个文件，删除 2 个文件\n\n确认继续吗？"
+	if got != want {
+		t.Fatalf("确认框正文不符：\n%s", got)
+	}
+	got = confirmDlgBody("A", "B", []string{"无关行"})
+	want = "准备从 A\n同步到 B\n\n当前同步为镜像模式，请确认方向正确\n\n确认继续吗？"
+	if got != want {
+		t.Fatalf("汇总行缺失时的正文不符：\n%s", got)
+	}
+}
+
+// 超量删除弹窗从 CLI 错误行提取数量与上限，命令行开关建议不进弹窗。
+func TestMassDeleteNumbersPattern(t *testing.T) {
+	hint := "错误: 本次将删除 156 个文件（输入目录共 3 个），超过安全上限 100。请先确认方向与两个目录无误，再加 --allow-mass-delete 重新执行"
+	m := massDeleteNumbersPattern.FindStringSubmatch(hint)
+	if m == nil || m[1] != "156" || m[2] != "100" {
+		t.Fatalf("应提取到数量与上限，实际 %v", m)
+	}
+}
+
 func TestValidateExcludeTextLineNumber(t *testing.T) {
 	err := validateExcludeText("cache\n\n[abc\n")
 	if err == nil {

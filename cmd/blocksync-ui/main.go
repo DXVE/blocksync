@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -1214,13 +1215,11 @@ func startRun(dry, verify, full, force, allowMass bool) {
 			}
 			if strings.Contains(line, mirror.ConfirmMarker) {
 				// 子进程打印该行后停在标准输入等待答复
-				body := confirmBody(recent)
-				if body == "" {
-					body = fmt.Sprintf("输入目录：%s\n输出目录：%s", src, dst)
-				}
+				// 弹窗只保留方向提醒与总量统计，逐文件明细留在日志区
+				body := confirmDlgBody(src, dst, recent)
 				answer := "n\n"
 				// 与命令行确认口径一致：默认否，回车不会误放行危险写入
-				if msgBox(body+"\n\n确认继续吗？", mbYesNo|mbIconWarning|mbDefButton2) == idYes {
+				if msgBox(body, mbYesNo|mbIconWarning|mbDefButton2) == idYes {
 					answer = "y\n"
 				}
 				_, _ = inW.Write([]byte(answer))
@@ -1271,17 +1270,23 @@ func startRun(dry, verify, full, force, allowMass bool) {
 	}()
 }
 
-// confirmBody 从日志尾部拼出确认框内容：去掉命令回显与标记行，保持自上而下的顺序。
-func confirmBody(lines []string) string {
-	var out []string
+// planTotalsPattern 匹配 CLI 确认摘要里的总量汇总行，供确认框提取新增/改动/删除计数。
+var planTotalsPattern = regexp.MustCompile(`预计新增 (\d+) 个文件，改动 (\d+) 个文件，删除 (\d+) 个文件`)
+
+// massDeleteNumbersPattern 从 CLI 超量删除错误行提取删除数量与安全上限。
+var massDeleteNumbersPattern = regexp.MustCompile(`本次将删除 (\d+) 个文件.*?超过安全上限 (\d+)`)
+
+// confirmDlgBody 组装同步确认框正文：方向提醒 + 总量统计 + 确认句。
+// 总量来自日志尾部的引擎汇总行；解析不到时省略统计行，明细仍在日志区。
+func confirmDlgBody(src, dst string, lines []string) string {
+	body := fmt.Sprintf("准备从 %s\n同步到 %s\n\n当前同步为镜像模式，请确认方向正确", src, dst)
 	for _, l := range lines {
-		t := strings.TrimSpace(l)
-		if t == "" || strings.HasPrefix(t, "输入：") || strings.HasPrefix(t, "输出：") || strings.Contains(l, mirror.ConfirmMarker) {
-			continue
+		if m := planTotalsPattern.FindStringSubmatch(l); m != nil {
+			body += fmt.Sprintf("\n预计新增 %s 个文件，改动 %s 个文件，删除 %s 个文件", m[1], m[2], m[3])
+			break
 		}
-		out = append(out, l)
 	}
-	return strings.Join(out, "\n")
+	return body + "\n\n确认继续吗？"
 }
 
 func setRunningUI(on bool) {
@@ -1733,9 +1738,8 @@ func cfgSaveForm(owner syscall.Handle, applying bool) bool {
 	// 反向那一次会以另一侧为准覆盖当前侧，必须让用户显式确认。
 	if applying && reversedFromMain(src, dst) {
 		curSrc, curDst := currentDirs()
-		body := fmt.Sprintf("主界面当前方向：%s → %s\r\n该配置方向：%s → %s\r\n\r\n"+
-			"应用后会调换输入与输出，下一次同步将以「%s」为准覆盖「%s」。\r\n确认要应用这个反向的配置吗？",
-			curSrc, curDst, src, dst, src, dst)
+		body := fmt.Sprintf("主界面当前方向：%s → %s\r\n该配置方向：%s → %s\r\n\r\n确认要应用这个配置吗？",
+			curSrc, curDst, src, dst)
 		if msgBoxOwner(owner, body, mbYesNo|mbIconWarning|mbDefButton2) != idYes {
 			return false
 		}
@@ -1939,9 +1943,12 @@ func flushUI() {
 			}
 		} else {
 			if hint := massDeleteHint(joined); hint != "" && !lastMass {
-				body := "本次要删除的文件数超过安全上限，同步已中止，未写入任何文件。\r\n\r\n" +
-					hint + "\r\n\r\n" +
-					"请先确认输入、输出目录没有填反。确认后将继续执行删除，继续吗？"
+				// 数量与上限从 CLI 错误行提取后按界面语义重排；命令行开关建议不进弹窗
+				body := "本次要删除的文件数超过安全上限，同步已中止，未写入任何文件。\r\n\r\n"
+				if m := massDeleteNumbersPattern.FindStringSubmatch(hint); m != nil {
+					body += fmt.Sprintf("本次将删除 %s 个文件，超过安全上限 %s。\r\n", m[1], m[2])
+				}
+				body += "请先确认输入、输出目录没有填反。确认后将继续执行删除。\r\n\r\n确认继续吗？"
 				if msgBox(body, mbYesNo|mbIconWarning|mbDefButton2) == idYes {
 					startRun(lastDry, lastVerify, lastFull, lastForce, true)
 					return
@@ -1956,9 +1963,7 @@ func flushUI() {
 						body.WriteString("\r\n")
 					}
 				}
-				body.WriteString("\r\n最可能的原因是有另一个 BlockSync（含另一个本程序窗口）正在同步同一对目录。\r\n")
-				body.WriteString("两个进程同时写同一对目录会互相破坏对方的数据与索引。\r\n\r\n")
-				body.WriteString("请先关闭其它窗口，确认没有同步在运行，再选择「是」接管锁并重试；\r\n")
+				body.WriteString("\r\n请先关闭其它窗口，确认没有同步在运行，再选择「是」接管锁并重试；\r\n")
 				body.WriteString("不确定时请选「否」，等确认后再手动重试。")
 				if msgBox(body.String(), mbYesNo|mbIconWarning|mbDefButton2) == idYes {
 					startRun(lastDry, lastVerify, lastFull, true, lastMass)
