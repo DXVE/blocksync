@@ -54,7 +54,8 @@ const usageText = `blocksync ` + version.Version + ` —— 大目录/大文件�
   --force       忽略上次异常退出遗留的目录锁
   --yes         跳过首次同步与删除前的确认（供脚本调用）
   --allow-mass-delete  删除数量超过安全上限时仍继续（确认无误再用）
-  --log-file P  把本次的全部输出（含进度与错误）另写一份到文件 P
+  --log-file P  把本次的全部输出（含进度与错误）另写一份到文件 P；不给时
+                sync/repair 自动写进本机日志目录
 
 源目录保护: 输入目录与输出目录相同、或互相包含时直接拒绝；每次写入与删除
 都会复核路径，确保不落在输入目录内。首次同步或需要删除文件时，会先列出计划
@@ -66,23 +67,47 @@ func main() {
 }
 
 // runCLI 执行一次命令行调用并返回退出码。
-// --log-file 在这里统一接管标准输出与标准错误，子命令无需关心日志去向。
+// 日志文件在这里统一接管标准输出与标准错误，子命令无需关心日志去向。
 func runCLI(args []string) int {
-	rest, logPath, err := takeLogFile(args)
+	opt, err := takeLogOptions(args)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "参数错误：%v\n\n", err)
 		fmt.Fprint(os.Stderr, usageText)
 		return 2
 	}
-	stop, err := startLogTee(logPath)
+	// 会产生写入的子命令默认落盘到本机日志目录，事后可按目录回溯；
+	// 图形界面总会显式传入 --log-file，因此不会多出一份默认日志。
+	if opt.path == "" && wantsLog(opt.rest) {
+		if p, err := state.NewLogPath("cli", time.Now()); err == nil {
+			opt.path = p
+		}
+	}
+	stop, err := startLogTee(opt.path, opt.note)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "提示：日志文件不可用（%v），本次只输出到终端\n", err)
+	} else if opt.path != "" && isTerminal(os.Stderr) {
+		fmt.Fprintf(os.Stderr, "日志文件：%s\n", opt.path)
 	}
-	code := dispatch(rest)
+	code := dispatch(opt.rest)
 	if stop != nil {
 		stop(code)
 	}
 	return code
+}
+
+// wantsLog 判断子命令是否默认写日志：只有会改动磁盘、事后可能排查的才需要。
+// 界面传入 --log-file 时本函数不生效；__hold 是守护进程，内容已在父进程日志里。
+func wantsLog(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	return args[0] == "sync" || args[0] == "repair"
+}
+
+// isTerminal 判断文件是否连着交互终端；日志路径提示只给人看，管道下不输出。
+func isTerminal(f *os.File) bool {
+	st, err := f.Stat()
+	return err == nil && st.Mode()&os.ModeCharDevice != 0
 }
 
 // dispatch 按子命令分派并返回退出码。
@@ -124,27 +149,41 @@ func dispatch(args []string) int {
 	return 0
 }
 
-// takeLogFile 取出全局选项 --log-file，返回其余参数与日志文件路径。
-func takeLogFile(args []string) (rest []string, path string, err error) {
+// logOptions 是本进程的日志去向：显式路径与文件头备注。
+type logOptions struct {
+	rest []string
+	path string
+	note string
+}
+
+// takeLogOptions 取出全局选项 --log-file 与内部选项 --log-note。
+// --log-note 由图形界面传入，在文件头记下选中的配置名等上下文。
+func takeLogOptions(args []string) (opt logOptions, err error) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case a == "--log-file":
 			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
-				return nil, "", errors.New("--log-file 需要一个文件路径")
+				return opt, errors.New("--log-file 需要一个文件路径")
 			}
-			path = args[i+1]
+			opt.path = args[i+1]
 			i++
 		case strings.HasPrefix(a, "--log-file="):
-			path = strings.TrimPrefix(a, "--log-file=")
-			if path == "" {
-				return nil, "", errors.New("--log-file 需要一个文件路径")
+			opt.path = strings.TrimPrefix(a, "--log-file=")
+			if opt.path == "" {
+				return opt, errors.New("--log-file 需要一个文件路径")
 			}
+		case a == "--log-note":
+			if i+1 >= len(args) {
+				return opt, errors.New("--log-note 需要一段文本")
+			}
+			opt.note = args[i+1]
+			i++
 		default:
-			rest = append(rest, a)
+			opt.rest = append(opt.rest, a)
 		}
 	}
-	return rest, path, nil
+	return opt, nil
 }
 
 // reorder 把选项移到位置参数之前，使 `blocksync sync A B --dry-run` 这种写法可用。
@@ -417,9 +456,12 @@ func cmdRepair(args []string) error {
 // ---------- sync ----------
 
 // askPlan 在实际写入前展示计划并要求确认；非交互输入按取消处理。
+// 屏幕上只有方向与三类计数，数据丢失的原因等明细只进日志文件。
 func askPlan(p mirror.Plan) (bool, error) {
 	fmt.Print("\n" + p.Summary())
-	fmt.Println("写入只发生在输出目录，输入目录保持只读。")
+	if logDetail != nil {
+		_, _ = io.WriteString(logDetail, p.Details())
+	}
 	fmt.Println(mirror.ConfirmMarker + "。")
 	fmt.Print("确认继续？[y/N]: ")
 	line, err := stdin.ReadString('\n')

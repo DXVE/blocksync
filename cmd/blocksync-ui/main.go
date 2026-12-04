@@ -358,8 +358,8 @@ var (
 	proc       *exec.Cmd
 	runLog     []string // 本次运行的全部输出行（仅界面线程读写），结束判定不能只看最后一批
 
-	logSink      *logFileSink // 本次启动的日志文件；打开失败为 nil
-	logPathShown bool         // 日志文件路径是否已在界面上提示过
+	logPath      string // 本次界面会话的日志文件路径；由 CLI 子进程写入
+	logPathShown bool   // 日志文件路径是否已在界面上提示过
 
 	lastSrc, lastDst                                   string
 	lastDry, lastVerify, lastFull, lastForce, lastMass bool
@@ -652,17 +652,9 @@ type logEvent struct {
 
 func appendLog(lines ...string) {
 	mu.Lock()
-	logSink.write(lines...)
 	for _, l := range lines {
 		logQueue = append(logQueue, logEvent{text: l})
 	}
-	mu.Unlock()
-}
-
-// appendLogFile 只写入日志文件、不在界面显示，用于运行边界标记。
-func appendLogFile(lines ...string) {
-	mu.Lock()
-	logSink.write(lines...)
 	mu.Unlock()
 }
 
@@ -1003,35 +995,6 @@ func readLogStream(r io.Reader, onLine func(string)) error {
 	}
 }
 
-// runVerb 返回日志文件里用于标记运行类型的词。
-func runVerb(dry bool) string {
-	if dry {
-		return "dry-run"
-	}
-	return "sync"
-}
-
-// runOptions 把本次运行的非默认选项拼成日志标记，默认配置不写。
-func runOptions(verify, full, force, allowMass bool) string {
-	var opts []string
-	if verify {
-		opts = append(opts, "--verify")
-	}
-	if full {
-		opts = append(opts, "--full")
-	}
-	if force {
-		opts = append(opts, "--force")
-	}
-	if allowMass {
-		opts = append(opts, "--allow-mass-delete")
-	}
-	if len(opts) == 0 {
-		return ""
-	}
-	return " [" + strings.Join(opts, " ") + "]"
-}
-
 // flushPendingLog 立即写入队列中已有的行；仅在界面线程调用。
 func flushPendingLog() {
 	mu.Lock()
@@ -1106,6 +1069,10 @@ func startRun(dry, verify, full, force, allowMass bool) {
 	if allowMass {
 		args = append(args, "--allow-mass-delete")
 	}
+	// 日志由子进程写：界面对外只显示简洁内容，完整记录落在同一个文件里
+	if logPath != "" {
+		args = append(args, "--log-file", logPath, "--log-note", "配置："+curProfile)
+	}
 	lastSrc, lastDst = src, dst
 	lastDry, lastVerify, lastFull, lastForce, lastMass = dry, verify, full, force, allowMass
 
@@ -1122,14 +1089,12 @@ func startRun(dry, verify, full, force, allowMass bool) {
 	runLog = nil
 	if !logPathShown {
 		logPathShown = true
-		if logSink != nil {
-			appendLog("日志文件：" + logSink.path)
+		if logPath != "" {
+			appendLog("日志文件：" + logPath)
 		} else {
 			appendLog("提示：日志文件不可用，本次只在界面保留日志")
 		}
 	}
-	// 日志文件里记下本次运行的边界，事后可按运行定位
-	appendLogFile(fmt.Sprintf("===== %s  %s  配置=%s  %s -> %s%s =====", time.Now().Format("2006-01-02 15:04:05"), runVerb(dry), curProfile, src, dst, runOptions(verify, full, force, allowMass)))
 	appendLog("配置：" + curProfile + "　" + src + " → " + dst)
 	if logLen() > 0 {
 		appendLog("")
@@ -1194,8 +1159,6 @@ func startRun(dry, verify, full, force, allowMass bool) {
 		sink := rowSink{append: logDisplayLine, replace: logDisplayReplace}
 		onLine := func(line string) {
 			if row, ok := parseTableRow(line); ok {
-				// 日志文件保留 CLI 原始行，界面才做表格化
-				appendLogFile(line)
 				mu.Lock()
 				if row.status == mirror.CalcMarker {
 					runPhase = phaseCalc
@@ -1279,21 +1242,28 @@ func startRun(dry, verify, full, force, allowMass bool) {
 	}()
 }
 
-// planTotalsPattern 匹配 CLI 确认摘要里的总量汇总行，供确认框提取新增/改动/删除计数。
-var planTotalsPattern = regexp.MustCompile(`预计新增 (\d+) 个文件，改动 (\d+) 个文件，删除 (\d+) 个文件`)
+// planLinePattern 匹配 CLI 确认摘要里的三行统计，供确认框引用。
+var planLinePattern = regexp.MustCompile(`^(预计新增|预计变更|预计删除) (\d+) 个文件(.*)$`)
+
+// reversedLinePattern 匹配摘要里的方向可疑提示行。
+var reversedLinePattern = regexp.MustCompile(`^方向可疑：`)
 
 // massDeleteNumbersPattern 从 CLI 超量删除错误行提取删除数量与安全上限。
 var massDeleteNumbersPattern = regexp.MustCompile(`本次将删除 (\d+) 个文件.*?超过安全上限 (\d+)`)
 
-// confirmDlgBody 组装同步确认框正文：方向提醒 + 总量统计 + 确认句。
-// 总量来自日志尾部的引擎汇总行；解析不到时省略统计行，明细仍在日志区。
+// confirmDlgBody 组装同步确认框正文：方向提醒 + 摘要里的统计行 + 确认句。
+// 统计行整行照抄（含文件名），解析不到时省略，明细仍在日志文件里。
 func confirmDlgBody(src, dst string, lines []string) string {
 	body := fmt.Sprintf("准备从 %s\n同步到 %s\n\n当前同步为镜像模式，请确认方向正确", src, dst)
+	var stats []string
 	for _, l := range lines {
-		if m := planTotalsPattern.FindStringSubmatch(l); m != nil {
-			body += fmt.Sprintf("\n预计新增 %s 个文件，改动 %s 个文件，删除 %s 个文件", m[1], m[2], m[3])
-			break
+		t := strings.TrimSpace(l)
+		if planLinePattern.MatchString(t) || reversedLinePattern.MatchString(t) {
+			stats = append(stats, t)
 		}
+	}
+	if len(stats) > 0 {
+		body += "\n" + strings.Join(stats, "\n")
 	}
 	return body + "\n\n确认继续吗？"
 }
@@ -1415,7 +1385,7 @@ func directionCheck(cfg *state.Config, profile, src, dst string) (expectSrc, exp
 
 // directionCard 是每次运行前的方向确认卡，正文只引用即将执行的参数。
 func directionCard(profile, src, dst string) string {
-	return fmt.Sprintf("配置：%s\n\n本次同步：\n  %s\n  （只读）\n  ↓\n  %s\n  （会被镜像覆盖与删除）\n\n确认开始同步吗？", profile, src, dst)
+	return fmt.Sprintf("配置：%s\n\n输入目录（只读）：%s\n输出目录（镜像覆盖）：%s\n\n确认开始同步吗？", profile, src, dst)
 }
 
 // openFolder 用资源管理器打开指定目录。
@@ -1582,7 +1552,9 @@ func cfgDlgCallback() uintptr {
 }
 
 // cfgDlgProc 配置管理对话框的窗口过程；激活、焦点与 ESC 由系统模态循环处理。
-func cfgDlgProc(hwnd syscall.Handle, m uint32, wParam, lParam uintptr) uintptr {
+// lParam 声明为 unsafe.Pointer：WM_NOTIFY 投递的是结构体指针，直接按指针接收，
+// 不必在回调内把整型槽位转换回指针。
+func cfgDlgProc(hwnd syscall.Handle, m uint32, wParam uintptr, lParam unsafe.Pointer) uintptr {
 	switch m {
 	case wmInitDialog:
 		hCfgDlg = hwnd
@@ -1610,11 +1582,10 @@ func cfgDlgProc(hwnd syscall.Handle, m uint32, wParam, lParam uintptr) uintptr {
 		return 1
 
 	case wmNotify:
-		if lParam == 0 || hCfgList == 0 {
+		if lParam == nil || hCfgList == 0 {
 			return 0
 		}
-		// 对话框过程只能把 lParam 声明为整型槽位，通知结构由系统投递
-		n := (*nmhdr)(unsafe.Pointer(lParam))
+		n := (*nmhdr)(lParam)
 		if n.hwndFrom == hCfgList && n.code == lvnSelChange {
 			cfgSelectCurrent()
 		}
@@ -1803,6 +1774,21 @@ func cfgNewDraft() {
 	pPostMessageW.Call(uintptr(hCfgName), emSetSel, 0, ^uintptr(0))
 }
 
+// configConfirmBody 组装保存或应用配置前的确认正文；applying 决定用「应用」还是「保存」措辞。
+// note 非空时作为额外提醒插在确认句之前。
+func configConfirmBody(applying bool, name, src, dst, note string) string {
+	verb := "保存"
+	if applying {
+		verb = "应用"
+	}
+	body := fmt.Sprintf("即将%s配置：%s\r\n\r\n输入目录（只读）：%s\r\n输出目录（镜像覆盖）：%s",
+		verb, name, src, dst)
+	if note != "" {
+		body += "\r\n\r\n" + note
+	}
+	return body + "\r\n\r\n确认" + verb + "吗？"
+}
+
 // cfgSaveForm 校验表单并落盘；applying 为真时把该配置设为当前生效配置。
 func cfgSaveForm(owner syscall.Handle, applying bool) bool {
 	name := strings.TrimSpace(getText(hCfgName))
@@ -1845,15 +1831,13 @@ func cfgSaveForm(owner syscall.Handle, applying bool) bool {
 	}
 	// 保存前把方向摆到人眼前：手输与粘贴不算确认，这一步才是表态的地方。
 	// 主界面已按反方向摆好目录时额外提醒：反向那一刻会以另一侧为准覆盖当前侧。
-	body := fmt.Sprintf("即将保存配置：%s\r\n\r\n  %s\r\n  （只读）\r\n  ↓\r\n  %s\r\n  （会被镜像覆盖与删除）",
-		name, src, dst)
+	note := ""
 	if applying && reversedFromMain(src, dst) {
 		curSrc, curDst := currentDirs()
-		body += fmt.Sprintf("\r\n\r\n注意：与主界面当前方向相反\r\n  主界面：%s → %s\r\n  该配置：%s → %s\r\n应用后主界面方向将翻转为配置方向。",
+		note = fmt.Sprintf("注意：与主界面当前方向相反\r\n  主界面：%s → %s\r\n  该配置：%s → %s\r\n应用后主界面方向将翻转为配置方向。",
 			curSrc, curDst, src, dst)
 	}
-	body += "\r\n\r\n确认保存吗？"
-	if msgBoxOwner(owner, body, mbYesNo|mbIconWarning|mbDefButton2) != idYes {
+	if msgBoxOwner(owner, configConfirmBody(applying, name, src, dst, note), mbYesNo|mbIconWarning|mbDefButton2) != idYes {
 		return false
 	}
 	cfgDlgCfg.SetProfile(oldName, state.Profile{Name: name, SrcDir: src, DstDir: dst})
@@ -1886,7 +1870,7 @@ func cfgDeleteCurrent(owner syscall.Handle) {
 		msgBoxOwner(owner, "请先在列表中选中要删除的配置。", mbOk|mbIconError)
 		return
 	}
-	if msgBoxOwner(owner, "确定删除配置“"+name+"”？\r\n\r\n主界面上的目录不会改变。", mbYesNo|mbIconWarning) != idYes {
+	if msgBoxOwner(owner, "确定删除配置“"+name+"”？", mbYesNo|mbIconWarning) != idYes {
 		return
 	}
 	cfgDlgCfg.DeleteProfile(name)
@@ -2043,7 +2027,6 @@ func flushUI() {
 		pSendMessageW.Call(uintptr(hProgress), pbmSetPos, done, 0)
 		joined := strings.Join(runLog, "\n")
 		elapsed := time.Since(start).Truncate(time.Second)
-		appendLogFile(fmt.Sprintf("===== 结束：退出码 %d，耗时 %s =====", code, elapsed))
 		if wasCancelled {
 			setText(hStatus, "已取消，未写入任何文件")
 		} else if code == 0 {
@@ -2280,11 +2263,9 @@ func main() {
 	// 窗口与消息循环必须始终在同一个 OS 线程上，否则 GetMessage 会收不到本窗口的消息
 	runtime.LockOSThread()
 
-	// 日志文件在窗口创建前打开：越早接管，越不会漏掉启动阶段的输出
-	logSink = openLogFile(time.Now())
-	defer logSink.close()
-	if logSink != nil {
-		appendLogFile(fmt.Sprintf("===== %s  启动 blocksync %s =====", time.Now().Format("2006-01-02 15:04:05"), version.Version))
+	// 日志文件由子进程写入，这里只确定路径与会话内保留的清理时机
+	if p, err := state.NewLogPath("gui", time.Now()); err == nil {
+		logPath = p
 	}
 
 	initDPI()

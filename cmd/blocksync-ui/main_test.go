@@ -5,13 +5,10 @@ package main
 import (
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 	"unsafe"
 
 	"blocksync/internal/state"
@@ -29,12 +26,12 @@ func newTestLogEdit(t *testing.T) (syscall.Handle, func()) {
 		runtime.UnlockOSThread()
 		t.Skip("无法创建编辑框，跳过界面用例")
 	}
-	oldLog, oldRun, oldView, oldSink := hLog, runLog, logView, logSink
-	hLog, runLog, logSink = syscall.Handle(h), nil, nil
+	oldLog, oldRun, oldView := hLog, runLog, logView
+	hLog, runLog = syscall.Handle(h), nil
 	logView = &logModel{limit: 500000}
 	return hLog, func() {
 		pDestroyWindow.Call(h)
-		hLog, runLog, logView, logSink = oldLog, oldRun, oldView, oldSink
+		hLog, runLog, logView = oldLog, oldRun, oldView
 		runtime.UnlockOSThread()
 	}
 }
@@ -120,71 +117,6 @@ type errReader struct{ err error }
 
 func (e errReader) Read([]byte) (int, error) { return 0, e.err }
 
-// 日志文件：写入内容可读回，超过保留期的旧文件在启动时清理。
-func TestLogFileSinkWritesAndPrunes(t *testing.T) {
-	base := t.TempDir()
-	t.Setenv("LOCALAPPDATA", base)
-
-	logDir := filepath.Join(base, "blocksync", "logs")
-	if err := os.MkdirAll(logDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	stale := filepath.Join(logDir, "gui-20200101-000000-1.log")
-	if err := os.WriteFile(stale, []byte("旧内容"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	old := time.Now().Add(-30 * 24 * time.Hour)
-	if err := os.Chtimes(stale, old, old); err != nil {
-		t.Fatal(err)
-	}
-
-	s := openLogFile(time.Now())
-	if s == nil {
-		t.Fatal("应能建立日志文件")
-	}
-	s.write("错误: 写入失败", "完成：扫描 287 个")
-	s.close()
-
-	data, err := os.ReadFile(s.path)
-	if err != nil {
-		t.Fatalf("读取日志文件失败: %v", err)
-	}
-	if got := string(data); !strings.Contains(got, "错误: 写入失败") || !strings.Contains(got, "完成：扫描 287 个") {
-		t.Fatalf("日志文件内容不完整:\n%s", got)
-	}
-	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("超过保留期的旧日志应在启动时被清理")
-	}
-}
-
-// appendLog 必须同时写入界面队列与日志文件。
-func TestAppendLogWritesFile(t *testing.T) {
-	base := t.TempDir()
-	t.Setenv("LOCALAPPDATA", base)
-
-	oldSink, oldQueue := logSink, logQueue
-	logSink = openLogFile(time.Now())
-	if logSink == nil {
-		t.Fatal("应能建立日志文件")
-	}
-	path := logSink.path
-	defer func() {
-		logSink.close()
-		logSink, logQueue = oldSink, oldQueue
-	}()
-
-	appendLog("错误: 写入失败")
-	logSink.close()
-
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("读取日志文件失败: %v", err)
-	}
-	if !strings.Contains(string(data), "错误: 写入失败") {
-		t.Fatalf("日志文件应包含追加的内容，实际为:\n%s", data)
-	}
-}
-
 func TestMassDeleteHint(t *testing.T) {
 	logText := "输入：A\n输出：B\n错误: 本次将删除 120 个文件（输入目录共 500 个），超过安全上限 100。请先确认方向与两个目录无误，再加 --allow-mass-delete 重新执行"
 	got := massDeleteHint(logText)
@@ -196,24 +128,28 @@ func TestMassDeleteHint(t *testing.T) {
 	}
 }
 
-// 确认框正文只保留方向提醒与总量统计；汇总行缺失时省略统计行，不阻断确认流程。
+// 确认框正文引用摘要的三行统计（含文件名）与方向可疑行；缺失时省略统计行，不阻断确认流程。
 func TestConfirmDlgBody(t *testing.T) {
 	lines := []string{
 		"输入：A",
 		"准备从 A 同步到 B",
-		"  截短 1 个文件：目标端更大，写入后末尾 1.7 GiB 会被丢弃",
-		"预计新增 3 个文件，改动 6 个文件，删除 2 个文件",
+		"方向可疑：输入端最新修改（2026-12-01 10:00:00）早于输出端（2026-12-02 09:00:00）",
+		"预计变更 9 个文件：a.vmdk、b.log …",
+		"预计删除 1 个文件：c.lck",
 	}
 	got := confirmDlgBody(`D:\工作资料\项目文件`, `E:\备份\项目文件`, lines)
 	want := "准备从 D:\\工作资料\\项目文件\n同步到 E:\\备份\\项目文件\n\n" +
-		"当前同步为镜像模式，请确认方向正确\n预计新增 3 个文件，改动 6 个文件，删除 2 个文件\n\n确认继续吗？"
+		"当前同步为镜像模式，请确认方向正确\n" +
+		"方向可疑：输入端最新修改（2026-12-01 10:00:00）早于输出端（2026-12-02 09:00:00）\n" +
+		"预计变更 9 个文件：a.vmdk、b.log …\n" +
+		"预计删除 1 个文件：c.lck\n\n确认继续吗？"
 	if got != want {
 		t.Fatalf("确认框正文不符：\n%s", got)
 	}
 	got = confirmDlgBody("A", "B", []string{"无关行"})
 	want = "准备从 A\n同步到 B\n\n当前同步为镜像模式，请确认方向正确\n\n确认继续吗？"
 	if got != want {
-		t.Fatalf("汇总行缺失时的正文不符：\n%s", got)
+		t.Fatalf("统计行缺失时的正文不符：\n%s", got)
 	}
 }
 
@@ -252,37 +188,6 @@ func TestProgressOfIgnoresDoneLines(t *testing.T) {
 	}
 	if _, _, ok := progressOf("完成：扫描 7 个，改动 4 个"); ok {
 		t.Fatal("汇总行不应推进进度")
-	}
-}
-
-// 折叠只影响界面：appendLogFile 写文件但不入界面队列。
-func TestAppendLogFileSkipsQueue(t *testing.T) {
-	base := t.TempDir()
-	t.Setenv("LOCALAPPDATA", base)
-
-	oldSink, oldQueue := logSink, logQueue
-	logQueue = nil
-	logSink = openLogFile(time.Now())
-	if logSink == nil {
-		t.Fatal("应能建立日志文件")
-	}
-	path := logSink.path
-	defer func() {
-		logSink.close()
-		logSink, logQueue = oldSink, oldQueue
-	}()
-
-	appendLogFile("未变行只进文件")
-	if len(logQueue) != 0 {
-		t.Fatalf("只写文件的接口不应进入界面队列: %v", logQueue)
-	}
-	logSink.close()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("读取日志文件失败: %v", err)
-	}
-	if !strings.Contains(string(data), "未变行只进文件") {
-		t.Fatalf("日志文件应包含该行，实际为:\n%s", data)
 	}
 }
 
@@ -540,13 +445,16 @@ func TestReversedFromMain(t *testing.T) {
 }
 
 // setTestDirs 用内存编辑框模拟主界面两个目录框；返回恢复函数。
+// 控件绑定创建它的线程，读取必须回到同一线程，否则发送窗口消息会永久阻塞。
 func setTestDirs(src, dst string) func() {
+	runtime.LockOSThread()
 	oldSrc, oldDst := hEditSrc, hEditDst
 	hEditSrc, hEditDst = newTestEdit(src), newTestEdit(dst)
 	return func() {
 		pDestroyWindow.Call(uintptr(hEditSrc))
 		pDestroyWindow.Call(uintptr(hEditDst))
 		hEditSrc, hEditDst = oldSrc, oldDst
+		runtime.UnlockOSThread()
 	}
 }
 
@@ -593,9 +501,29 @@ func TestDirectionCheck(t *testing.T) {
 // 方向确认卡的正文必须写出真实方向与哪一侧会被写。
 func TestDirectionCardShowsDirection(t *testing.T) {
 	body := directionCard("备份", `S:\src`, `C:\dst`)
-	for _, want := range []string{"备份", `S:\src`, `C:\dst`, "只读", "覆盖与删除"} {
+	for _, want := range []string{"备份", `S:\src`, `C:\dst`, "只读", "镜像覆盖"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("确认卡缺少 %q:\n%s", want, body)
 		}
+	}
+}
+
+// 保存与应用共用一套正文结构，动词与确认句随按钮变化；反向提醒作为额外段落插入。
+func TestConfigConfirmBody(t *testing.T) {
+	saveCase := configConfirmBody(false, "测试", `S:\src`, `C:\dst`, "")
+	want := "即将保存配置：测试\r\n\r\n" +
+		"输入目录（只读）：S:\\src\r\n输出目录（镜像覆盖）：C:\\dst\r\n\r\n确认保存吗？"
+	if saveCase != want {
+		t.Fatalf("保存正文不符：\n%q", saveCase)
+	}
+	applyCase := configConfirmBody(true, "测试", `S:\src`, `C:\dst`, "")
+	want = "即将应用配置：测试\r\n\r\n" +
+		"输入目录（只读）：S:\\src\r\n输出目录（镜像覆盖）：C:\\dst\r\n\r\n确认应用吗？"
+	if applyCase != want {
+		t.Fatalf("应用正文不符：\n%q", applyCase)
+	}
+	withNote := configConfirmBody(true, "测试", `S:\src`, `C:\dst`, "注意：方向相反")
+	if !strings.Contains(withNote, "注意：方向相反") || !strings.HasSuffix(withNote, "确认应用吗？") {
+		t.Fatalf("提醒应插在确认句之前：\n%s", withNote)
 	}
 }

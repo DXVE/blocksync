@@ -252,8 +252,11 @@ func TestConfirmWhenTargetWillBeTruncated(t *testing.T) {
 	if got.TruncateFiles != 1 || got.TruncateBytes != int64(24<<10)-int64(8<<10) {
 		t.Fatalf("截短统计不符：files=%d bytes=%d", got.TruncateFiles, got.TruncateBytes)
 	}
-	if !strings.Contains(got.Summary(), "截短 1 个文件") {
-		t.Fatalf("摘要应提示截短：\n%s", got.Summary())
+	if s := got.Summary(); !strings.Contains(s, "预计变更 1 个文件：v.vmdk") {
+		t.Fatalf("摘要应把截短计入变更并列出文件名：\n%s", s)
+	}
+	if d := got.Details(); !strings.Contains(d, "末尾共") || !strings.Contains(d, "目标更长=1") {
+		t.Fatalf("明细应写明截短与丢失体积：\n%s", d)
 	}
 }
 
@@ -518,7 +521,7 @@ func TestReversedDirsAggregateConfirms(t *testing.T) {
 		t.Fatalf("逐文件判定应全部安静：overwrite=%d delete=%d truncate=%d",
 			got.OverwriteFiles, got.DeleteFiles, got.TruncateFiles)
 	}
-	if !strings.Contains(got.Summary(), "输入目录最新修改时间") {
+	if !strings.Contains(got.Summary(), "方向可疑") {
 		t.Fatalf("摘要应提示输入目录整体较旧：\n%s", got.Summary())
 	}
 }

@@ -18,6 +18,13 @@ import (
 var bin string
 
 func TestMain(m *testing.M) {
+	// 子进程默认落盘日志，统一指到临时目录，避免污染真实用户日志目录
+	base, err := os.MkdirTemp("", "blocksync-local-")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("LOCALAPPDATA", base)
+
 	dir, err := os.MkdirTemp("", "blocksync-bin-")
 	if err != nil {
 		panic(err)
@@ -32,6 +39,7 @@ func TestMain(m *testing.M) {
 	}
 	code := m.Run()
 	os.RemoveAll(dir)
+	os.RemoveAll(base)
 	os.Exit(code)
 }
 
@@ -472,6 +480,81 @@ func TestLogFileCapturesBothStreams(t *testing.T) {
 	}
 }
 
+// 未给 --log-file 时，sync 自动在本机日志目录留下记录；version 之类不应产生文件。
+func TestDefaultLogFileForSync(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("LOCALAPPDATA", base)
+	logDir := filepath.Join(base, "blocksync", "logs")
+
+	_, a, b := setup(t)
+	writeFile(t, filepath.Join(a, "a.txt"), []byte("alpha"))
+	out := run(t, "sync", a, b, "--yes", testLBArg, testSBArg)
+	if strings.Contains(out, "logs") {
+		t.Fatalf("非交互输出不应提示日志路径:\n%s", out)
+	}
+
+	ents, err := os.ReadDir(logDir)
+	if err != nil {
+		t.Fatalf("默认日志目录未建立: %v", err)
+	}
+	var cliLogs []string
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), "cli-") {
+			cliLogs = append(cliLogs, e.Name())
+		}
+	}
+	if len(cliLogs) != 1 {
+		t.Fatalf("一次 sync 应恰好产生一个 cli 日志，实际 %v", cliLogs)
+	}
+	data, err := os.ReadFile(filepath.Join(logDir, cliLogs[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(data); !strings.Contains(got, "完成：扫描 1 个，改动 1 个") {
+		t.Fatalf("日志文件应含终端上的汇总行原文:\n%s", got)
+	}
+
+	before := len(cliLogs)
+	run(t, "version")
+	ents, err = os.ReadDir(logDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := 0
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), "cli-") {
+			after++
+		}
+	}
+	if after != before {
+		t.Fatalf("version 不应产生日志文件，实际从 %d 变成 %d", before, after)
+	}
+}
+
+// 计划明细只写日志文件：屏幕上看不到截短/覆盖的原因，文件里有。
+func TestPlanDetailsOnlyInLogFile(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	_, a, b := setup(t)
+
+	writeFile(t, filepath.Join(a, "v.vmdk"), rnd(8*1024, 91))
+	run(t, "sync", a, b, "--yes", testLBArg, testSBArg)
+	// 目标端被写长，本轮会被截短
+	writeFile(t, filepath.Join(b, "v.vmdk"), rnd(24*1024, 92))
+
+	logPath := filepath.Join(t.TempDir(), "plan.log")
+	out := runExpectFail(t, "sync", a, b, testLBArg, testSBArg, "--log-file", logPath)
+	if strings.Contains(out, "会被丢弃") {
+		t.Fatalf("截短原因不应上屏:\n%s", out)
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(data); !strings.Contains(got, "原因：1 个文件目标端更长") {
+		t.Fatalf("日志文件应含截短原因:\n%s", got)
+	}
+}
+
 // 回归：目标端同名文件更新时（同长度）镜像会整片覆盖，必须停下等确认，
 // 且取消后目标数据一个字节都不能被改动。
 func TestStaleSourceOverNewerTargetRequiresConfirm(t *testing.T) {
@@ -494,8 +577,8 @@ func TestStaleSourceOverNewerTargetRequiresConfirm(t *testing.T) {
 	if !strings.Contains(out, mirror.ConfirmMarker) {
 		t.Fatalf("目标更新时应要求确认，实际:\n%s", out)
 	}
-	if !strings.Contains(out, "自上次同步后被改动") {
-		t.Fatalf("摘要应点名目标被外部改动，实际:\n%s", out)
+	if !strings.Contains(out, "预计变更 1 个文件") {
+		t.Fatalf("摘要应把目标被外部改动计入变更，实际:\n%s", out)
 	}
 	// 取消后目标内容必须原样保留
 	if got, err := os.ReadFile(filepath.Join(b, "vmware.log")); err != nil || !bytes.Equal(got, newer) {
@@ -519,8 +602,11 @@ func TestTargetTruncationRequiresConfirm(t *testing.T) {
 	}
 
 	out := runExpectFail(t, "sync", a, b, testLBArg, testSBArg)
-	if !strings.Contains(out, "截短 1 个文件") {
-		t.Fatalf("摘要应提示截短，实际:\n%s", out)
+	if !strings.Contains(out, "预计变更 1 个文件：disk.vmdk") {
+		t.Fatalf("摘要应把截短列入变更并列出文件名，实际:\n%s", out)
+	}
+	if strings.Contains(out, "会被丢弃") {
+		t.Fatalf("截短原因只应写日志文件，不应上屏，实际:\n%s", out)
 	}
 	if got, err := os.ReadFile(filepath.Join(b, "disk.vmdk")); err != nil || !bytes.Equal(got, grown) {
 		t.Fatalf("取消后目标不应被截断: err=%v len=%d", err, len(got))
@@ -569,8 +655,8 @@ func TestOverwriteTargetWithOlderMtimeRequiresConfirm(t *testing.T) {
 	}
 
 	out := runExpectFail(t, "sync", a, b, testLBArg, testSBArg)
-	if !strings.Contains(out, "自上次同步后被改动") {
-		t.Fatalf("摘要应点名目标被外部改动，实际:\n%s", out)
+	if !strings.Contains(out, "预计变更 1 个文件") {
+		t.Fatalf("摘要应把目标被外部改动计入变更，实际:\n%s", out)
 	}
 	if got, err := os.ReadFile(filepath.Join(b, "a.bin")); err != nil || !bytes.Equal(got, newerContent) {
 		t.Fatalf("取消后目标不应被改动: err=%v", err)

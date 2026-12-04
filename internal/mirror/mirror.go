@@ -91,6 +91,19 @@ type Plan struct {
 	DeleteFiles  int
 	DeleteBytes  int64
 	FirstRun     bool
+
+	// 各类文件名的前若干个，供摘要列出；只存名字，计数以对应字段为准。
+	NewNames, ChangedNames, DeleteNames []string
+}
+
+// summaryNames 摘要每类最多列出的文件名个数，超出以 … 收尾。
+const summaryNames = 20
+
+// addName 收集摘要里要列出的文件名，达到上限后不再追加。
+func addName(dst *[]string, rel string) {
+	if len(*dst) < summaryNames {
+		*dst = append(*dst, rel)
+	}
 }
 
 // ErrCancelled 用户在确认阶段取消，未写入任何文件。
@@ -103,39 +116,60 @@ func (p Plan) NeedsConfirm() bool {
 	return p.FirstRun || p.DeleteFiles > 0 || p.TruncateFiles > 0 || p.OverwriteFiles > 0 || p.ReversedDirs
 }
 
-// Summary 生成给人看的计划摘要。
+// Summary 生成给人看的计划摘要：方向、可选的方向可疑提示，以及新增/变更/删除三行。
+// 文件名只列前若干项，完整清单与各类体积见日志文件里的 Details。
 func (p Plan) Summary() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "准备从 %s 同步到 %s\n", p.Source, p.Target)
+	fmt.Fprintf(&b, "准备从 %s 同步到 %s", p.Source, p.Target)
 	if p.FirstRun {
-		b.WriteString("  目标目录还没有索引，本次为首次同步\n")
+		b.WriteString("（首次同步）")
 	}
-	if p.NewFiles > 0 {
-		fmt.Fprintf(&b, "  新增 %d 个文件（约 %s）\n", p.NewFiles, scan.FormatSize(uint64(p.NewBytes)))
-	}
-	if p.ResizedFiles > 0 {
-		fmt.Fprintf(&b, "  大小变化 %d 个文件（共 %s）\n", p.ResizedFiles, scan.FormatSize(uint64(p.ResizedBytes)))
-	}
-	if p.CompareFiles > 0 {
-		fmt.Fprintf(&b, "  需比对 %d 个文件（大小相同，写入量取决于块比对）\n", p.CompareFiles)
-	}
-	if p.TruncateFiles > 0 {
-		fmt.Fprintf(&b, "  截短 %d 个文件：目标端更大，写入后末尾 %s 会被丢弃\n", p.TruncateFiles, scan.FormatSize(uint64(p.TruncateBytes)))
-	}
-	if p.OverwriteFiles > 0 {
-		fmt.Fprintf(&b, "  %d 个文件的目标端自上次同步后被改动（共 %s）：本次会以源端为准覆盖，确认方向没有写反\n", p.OverwriteFiles, scan.FormatSize(uint64(p.OverwriteBytes)))
-	}
+	b.WriteString("\n")
+	// 方向整体反序是触发确认的独立条件，此时三类计数可能全为 0，不能省略
 	if p.ReversedDirs {
-		fmt.Fprintf(&b, "  输入目录最新修改时间（%s）早于输出目录（%s）：正常方向输入应更新，请确认方向没有写反\n",
+		fmt.Fprintf(&b, "方向可疑：输入端最新修改（%s）早于输出端（%s）\n",
 			formatTime(p.SrcLatest), formatTime(p.DstLatest))
 	}
-	if p.DeleteFiles > 0 {
-		fmt.Fprintf(&b, "  删除 %d 个文件（共 %s）\n", p.DeleteFiles, scan.FormatSize(uint64(p.DeleteBytes)))
+	line := func(kind string, n int, names []string) {
+		if n == 0 {
+			return
+		}
+		s := fmt.Sprintf("%s %d 个文件", kind, n)
+		if len(names) > 0 {
+			s += "：" + strings.Join(names, "、")
+			if n > len(names) {
+				s += " …"
+			}
+		}
+		b.WriteString(s + "\n")
 	}
-	// 总量汇总行：界面确认框只引用这一行，其余明细留在日志区。
-	// 改动数不与新增重复计数（每个源文件只落在一个分类里），需比对的文件本轮未必真的写入，故用「预计」。
-	fmt.Fprintf(&b, "预计新增 %d 个文件，改动 %d 个文件，删除 %d 个文件\n",
-		p.NewFiles, p.ResizedFiles+p.TruncateFiles+p.CompareFiles, p.DeleteFiles)
+	// 需比对的文件本轮未必真的写入，故「变更」是预计值
+	line("预计新增", p.NewFiles, p.NewNames)
+	line("预计变更", p.ResizedFiles+p.TruncateFiles+p.CompareFiles, p.ChangedNames)
+	line("预计删除", p.DeleteFiles, p.DeleteNames)
+	return b.String()
+}
+
+// Details 生成只写日志文件的计划明细：各类计数与体积、数据丢失的原因、两侧最新时刻。
+// 逐文件路径已在同一次运行的进度行里，这里不重复列出。
+func (p Plan) Details() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "计划：首次同步=%t 方向反序=%t\n", p.FirstRun, p.ReversedDirs)
+	fmt.Fprintf(&b, "  计数：新增=%d 大小变化=%d 需比对=%d 目标更长=%d 目标被改动=%d 删除=%d\n",
+		p.NewFiles, p.ResizedFiles, p.CompareFiles, p.TruncateFiles, p.OverwriteFiles, p.DeleteFiles)
+	fmt.Fprintf(&b, "  体积：新增=%s 大小变化=%s 目标更长=%s 目标被改动=%s 删除=%s\n",
+		scan.FormatSize(uint64(p.NewBytes)), scan.FormatSize(uint64(p.ResizedBytes)),
+		scan.FormatSize(uint64(p.TruncateBytes)), scan.FormatSize(uint64(p.OverwriteBytes)),
+		scan.FormatSize(uint64(p.DeleteBytes)))
+	if p.TruncateFiles > 0 {
+		fmt.Fprintf(&b, "  原因：%d 个文件目标端更长，写入后末尾共 %s 会被丢弃\n",
+			p.TruncateFiles, scan.FormatSize(uint64(p.TruncateBytes)))
+	}
+	if p.OverwriteFiles > 0 {
+		fmt.Fprintf(&b, "  原因：%d 个文件的目标端自上次同步后被改动（共 %s），本次以源端为准覆盖\n",
+			p.OverwriteFiles, scan.FormatSize(uint64(p.OverwriteBytes)))
+	}
+	fmt.Fprintf(&b, "  时刻：输入最新=%s 输出最新=%s\n", formatTime(p.SrcLatest), formatTime(p.DstLatest))
 	return b.String()
 }
 
@@ -664,19 +698,24 @@ func buildPlan(o Options, srcFiles []scan.Entry, dstMap map[string]scan.Entry, d
 		case !ok:
 			p.NewFiles++
 			p.NewBytes += f.Size
+			addName(&p.NewNames, f.Rel)
 		case d.Size > f.Size:
 			// 目标端更长：写入后按源长度截断，超出部分从目标丢失
 			p.TruncateFiles++
 			p.TruncateBytes += d.Size - f.Size
+			addName(&p.ChangedNames, f.Rel)
 		case d.Size != f.Size:
 			p.ResizedFiles++
 			p.ResizedBytes += f.Size
+			addName(&p.ChangedNames, f.Rel)
 		default:
 			p.CompareFiles++
+			addName(&p.ChangedNames, f.Rel)
 		}
 	}
 	for _, f := range dels {
 		p.DeleteBytes += f.Size
+		addName(&p.DeleteNames, f.Rel)
 	}
 	p.DeleteFiles = len(dels)
 	// 汇总方向判定：正常方向下源端最新修改时间应不早于目标端，容差内视为同时；

@@ -12,10 +12,14 @@ import (
 	"blocksync/internal/version"
 )
 
+// logDetail 是日志文件的写入句柄，供只应落盘、不上屏的内容使用；没有日志文件时为 nil。
+var logDetail io.Writer
+
 // startLogTee 把本进程的标准输出与标准错误同时写进日志文件。
 // 两路各建一条管道以保留 stdout/stderr 的区分（重定向语义不变），文件写入串行化。
+// note 非空时紧跟文件头写一行备注，用于记录图形界面选中的配置名等上下文。
 // 返回的收尾函数写入退出码并关闭文件；path 为空时返回 (nil, nil)。
-func startLogTee(path string) (stop func(code int), err error) {
+func startLogTee(path, note string) (stop func(code int), err error) {
 	if path == "" {
 		return nil, nil
 	}
@@ -31,6 +35,9 @@ func startLogTee(path string) (stop func(code int), err error) {
 	// 头部直接写文件：此时标准输出尚未被接管
 	fmt.Fprintf(f, "===== %s  blocksync %s  %s =====\n",
 		time.Now().Format("2006-01-02 15:04:05"), version.Version, strings.Join(os.Args[1:], " "))
+	if note != "" {
+		fmt.Fprintf(f, "%s\n", note)
+	}
 
 	locked := &lockedWriter{w: f}
 	oldOut, oldErr := os.Stdout, os.Stderr
@@ -47,6 +54,7 @@ func startLogTee(path string) (stop func(code int), err error) {
 		return nil, err
 	}
 	os.Stdout, os.Stderr = outW, errW
+	logDetail = locked
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -59,6 +67,7 @@ func startLogTee(path string) (stop func(code int), err error) {
 		_ = errW.Close()
 		wg.Wait()
 		fmt.Fprintf(f, "===== 结束：退出码 %d =====\n", code)
+		logDetail = nil
 		_ = f.Close()
 	}, nil
 }
