@@ -354,6 +354,35 @@ func TestLogTableAppendsThenCompletes(t *testing.T) {
 	}
 }
 
+// 校验行是写入后的临时状态：替换显示但不顶替结果行，完成时仍显示「更新 / 新增」。
+func TestLogTableVerifyKeepsResult(t *testing.T) {
+	var got []string
+	sink := rowSink{
+		append:  func(s string) { got = append(got, "A "+s) },
+		replace: func(s string) { got = append(got, "R "+s) },
+	}
+	var table logTable
+
+	calc, _ := parseTableRow("[1/1] 哈希计算  a.bin  1.0 MiB")
+	table.start(calc, sink)
+	res, _ := parseTableRow("[1/1] 更新  a.bin  变化 1.0 MiB / 共 1.0 MiB")
+	table.start(res, sink)
+	if want := "R [1/1]	更新	a.bin	变化 1.0 MiB / 共 1.0 MiB"; got[1] != want {
+		t.Fatalf("结果行应覆盖读取行，期望 %q，实际 %q", want, got[1])
+	}
+
+	ver, _ := parseTableRow("[1/1] 校验  a.bin  1.0 MiB")
+	table.start(ver, sink)
+	if want := "R [1/1]	校验	a.bin	1.0 MiB"; got[2] != want {
+		t.Fatalf("校验行应就地替换显示，期望 %q，实际 %q", want, got[2])
+	}
+
+	table.finish("[1/1]", "[1/1] 完成  a.bin", sink)
+	if want := "R [1/1]	更新	a.bin	变化 1.0 MiB / 共 1.0 MiB	完成"; got[3] != want {
+		t.Fatalf("完成时应恢复结果行并补完成列，期望 %q，实际 %q", want, got[3])
+	}
+}
+
 // 原地刷新只改动最后一行：前置行保留，模型字符数与控件一致。
 func TestReplaceLastLogLineOverwritesTail(t *testing.T) {
 	logEdit, cleanup := newTestLogEdit(t)
@@ -498,12 +527,23 @@ func TestDirectionCheck(t *testing.T) {
 	}
 }
 
-// 方向确认卡的正文必须写出真实方向与哪一侧会被写。
+// 方向确认卡的正文必须写出真实方向与哪一侧会被写；比对模式不得出现同步口径。
 func TestDirectionCardShowsDirection(t *testing.T) {
-	body := directionCard("备份", `S:\src`, `C:\dst`)
-	for _, want := range []string{"备份", `S:\src`, `C:\dst`, "只读", "镜像覆盖"} {
+	body := directionCard("备份", `S:\src`, `C:\dst`, false)
+	for _, want := range []string{"备份", `S:\src`, `C:\dst`, "只读", "镜像覆盖", "确认开始同步吗？"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("确认卡缺少 %q:\n%s", want, body)
+		}
+	}
+	dryCard := directionCard("备份", `S:\src`, `C:\dst`, true)
+	for _, want := range []string{"备份", `S:\src`, `C:\dst`, "确认开始比对吗？", "不写入任何文件"} {
+		if !strings.Contains(dryCard, want) {
+			t.Fatalf("比对卡缺少 %q:\n%s", want, dryCard)
+		}
+	}
+	for _, unwanted := range []string{"镜像覆盖", "开始同步"} {
+		if strings.Contains(dryCard, unwanted) {
+			t.Fatalf("比对卡不应出现 %q:\n%s", unwanted, dryCard)
 		}
 	}
 }

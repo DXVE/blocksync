@@ -59,9 +59,6 @@ var (
 	pCreateMenu              = user32.NewProc("CreateMenu")
 	pCreatePopupMenu         = user32.NewProc("CreatePopupMenu")
 	pAppendMenuW             = user32.NewProc("AppendMenuW")
-	pDeleteMenu              = user32.NewProc("DeleteMenu")
-	pGetMenuItemCount        = user32.NewProc("GetMenuItemCount")
-	pDrawMenuBar             = user32.NewProc("DrawMenuBar")
 	pLoadCursorW             = user32.NewProc("LoadCursorW")
 	pGetSystemMetrics        = user32.NewProc("GetSystemMetrics")
 	pSetWindowPos            = user32.NewProc("SetWindowPos")
@@ -149,14 +146,9 @@ const (
 	idYes         = 6
 	mbDefButton2  = 0x00000100
 
-	// idProfileBase 是「配置」菜单里每条配置的命令号起点，其余编号顺延。
-	idProfileBase = 4000
-
-	mfString     = 0x00000000
-	mfPopup      = 0x00000010
-	mfSeparator  = 0x00000800
-	mfByPosition = 0x00000400
-	mfGrayed     = 0x00000001
+	mfString    = 0x00000000
+	mfPopup     = 0x00000010
+	mfSeparator = 0x00000800
 
 	swShow = 5
 
@@ -318,10 +310,12 @@ const (
 	idDlgCancel = 2
 )
 
-// 逐文件阶段：计算哈希与处理（写入、校验）。状态栏按它切换文案。
+// 逐文件阶段：读取（哈希或复制）、写入与校验。状态栏按它切换文案。
 const (
-	phaseCalc = "calc"
-	phaseProc = "proc"
+	phaseCalc   = "calc"
+	phaseCopy   = "copy"
+	phaseVerify = "verify"
+	phaseProc   = "proc"
 )
 
 var (
@@ -336,7 +330,6 @@ var (
 	hBtnSync, hBtnDry, hBtnCancel syscall.Handle
 	hBtnCfgMgr                    syscall.Handle
 	hStatus, hProgress, hLog      syscall.Handle
-	hMenuCfg                      syscall.Handle
 	// curProfile 是本次运行选中的配置名；启动时为空，不跨启动记忆。
 	curProfile  string
 	hMeasureDC  uintptr // 日志区字体度量用，读取协程独占
@@ -936,11 +929,15 @@ type logTable struct {
 
 // start 处理一条未完成的逐文件行：立即追加显示，并记为可补完成列的行。
 // 同一序号的行（哈希计算 → 结果）就地替换，一个文件始终只占一行。
+// 校验行是写入后的临时状态：只替换显示，不改变待完成的结果行，
+// 否则完成行会把「校验」当成结果补上完成列，真正的「更新 / 新增」就丢了。
 func (t *logTable) start(row tableRow, sink rowSink) {
 	cp := row
 	if t.cur != nil && t.cur.idx == row.idx {
 		sink.replace(formatTableRow(row, fitPath(row.path, logColWidth, textWidth), false))
-		t.cur = &cp
+		if row.status != mirror.VerifyMarker {
+			t.cur = &cp
+		}
 		return
 	}
 	t.cur = &cp
@@ -1016,7 +1013,7 @@ func startRun(dry, verify, full, force, allowMass bool) {
 	src := strings.TrimSpace(getText(hEditSrc))
 	dst := strings.TrimSpace(getText(hEditDst))
 	if src == "" || dst == "" {
-		msgBox("请先从「配置」菜单选择一条配置。", mbOk|mbIconError)
+		msgBox("请先通过「配置管理…」应用一条配置。", mbOk|mbIconError)
 		return
 	}
 	if strings.EqualFold(filepath.Clean(src), filepath.Clean(dst)) {
@@ -1025,7 +1022,7 @@ func startRun(dry, verify, full, force, allowMass bool) {
 	}
 	// 方向必须来自已保存的配置：手输、粘贴、浏览选目录都只是草稿，不是人的确认
 	if curProfile == "" {
-		msgBox("本次方向没有对应的配置。\n\n请先从「配置」菜单选择一条配置；若要使用当前目录，请到「配置管理」里保存成配置。",
+		msgBox("本次方向没有对应的配置。\n\n请先通过「配置管理…」应用一条配置；当前目录若还没保存过，在里面保存成配置并应用即可。",
 			mbOk|mbIconError)
 		return
 	}
@@ -1042,8 +1039,8 @@ func startRun(dry, verify, full, force, allowMass bool) {
 		msgBox(reason, mbOk|mbIconError)
 		return
 	}
-	// 每次运行都过一道方向确认：卡片正文只引用即将执行的参数
-	if msgBox(directionCard(curProfile, src, dst), mbYesNo|mbIconWarning) != idYes {
+	// 每次运行都过一道方向确认：卡片正文只引用即将执行的参数，按比对/同步区分措辞
+	if msgBox(directionCard(curProfile, src, dst, dry), mbYesNo|mbIconWarning) != idYes {
 		return
 	}
 	exe, cleanup, err := ensureExe()
@@ -1069,9 +1066,10 @@ func startRun(dry, verify, full, force, allowMass bool) {
 	if allowMass {
 		args = append(args, "--allow-mass-delete")
 	}
-	// 日志由子进程写：界面对外只显示简洁内容，完整记录落在同一个文件里
+	// 日志由子进程写：界面对外只显示简洁内容，完整记录落在同一个文件里。
+	// --log-merged 告知子进程两路输出指向同一管道，写日志时合并成一路以保序。
 	if logPath != "" {
-		args = append(args, "--log-file", logPath, "--log-note", "配置："+curProfile)
+		args = append(args, "--log-file", logPath, "--log-merged", "--log-note", "配置："+curProfile)
 	}
 	lastSrc, lastDst = src, dst
 	lastDry, lastVerify, lastFull, lastForce, lastMass = dry, verify, full, force, allowMass
@@ -1160,9 +1158,14 @@ func startRun(dry, verify, full, force, allowMass bool) {
 		onLine := func(line string) {
 			if row, ok := parseTableRow(line); ok {
 				mu.Lock()
-				if row.status == mirror.CalcMarker {
+				switch row.status {
+				case mirror.CalcMarker:
 					runPhase = phaseCalc
-				} else {
+				case mirror.CopyMarker:
+					runPhase = phaseCopy
+				case mirror.VerifyMarker:
+					runPhase = phaseVerify
+				default:
 					runPhase = phaseProc
 				}
 				mu.Unlock()
@@ -1281,13 +1284,9 @@ func setRunningUI(on bool) {
 	enable(hChkFull, !on)
 }
 
-// buildMenu 创建菜单栏：目录操作与配置选择收进菜单，比对与同步留在主界面。
+// buildMenu 创建菜单栏：目录操作收进菜单，配置入口留在主界面的「配置管理…」按钮。
 func buildMenu() syscall.Handle {
 	menu, _, _ := pCreateMenu.Call()
-
-	cfgMenu, _, _ := pCreatePopupMenu.Call()
-	hMenuCfg = syscall.Handle(cfgMenu)
-	pAppendMenuW.Call(menu, mfPopup, cfgMenu, uintptr(unsafe.Pointer(u16("配置"))))
 
 	dir, _, _ := pCreatePopupMenu.Call()
 	pAppendMenuW.Call(dir, mfString, idOpenSrc, uintptr(unsafe.Pointer(u16("打开原目录"))))
@@ -1299,68 +1298,6 @@ func buildMenu() syscall.Handle {
 	return syscall.Handle(menu)
 }
 
-// rebuildProfileMenu 按当前配置列表重填「配置」菜单：每条配置一项，末尾是管理入口。
-// 菜单项的命令号按 idProfileBase + 下标生成，下标与 Profiles 顺序一致。
-func rebuildProfileMenu(cfg *state.Config) {
-	if hMenuCfg == 0 {
-		return
-	}
-	for {
-		n, _, _ := pGetMenuItemCount.Call(uintptr(hMenuCfg))
-		if int32(n) <= 0 {
-			break
-		}
-		pDeleteMenu.Call(uintptr(hMenuCfg), 0, mfByPosition)
-	}
-	items := 0
-	if cfg != nil {
-		for i, p := range cfg.Profiles {
-			if p.SrcDir == "" || p.DstDir == "" {
-				continue
-			}
-			pAppendMenuW.Call(uintptr(hMenuCfg), mfString, uintptr(idProfileBase+i),
-				uintptr(unsafe.Pointer(u16(p.Name))))
-			items++
-		}
-	}
-	if items == 0 {
-		pAppendMenuW.Call(uintptr(hMenuCfg), mfString|mfGrayed, 0,
-			uintptr(unsafe.Pointer(u16("（尚无配置）"))))
-	}
-	pAppendMenuW.Call(uintptr(hMenuCfg), mfSeparator, 0, 0)
-	pAppendMenuW.Call(uintptr(hMenuCfg), mfString, idCfgMgr, uintptr(unsafe.Pointer(u16("配置管理…"))))
-	if mainHwnd != 0 {
-		pDrawMenuBar.Call(uintptr(mainHwnd))
-	}
-}
-
-// applyProfileByIndex 把「配置」菜单里第 i 条配置填入主界面。
-func applyProfileByIndex(i int) {
-	cfg, err := state.LoadConfig()
-	if err != nil || cfg == nil || i < 0 || i >= len(cfg.Profiles) {
-		msgBox("读取配置失败，请重试。", mbOk|mbIconError)
-		return
-	}
-	applyProfile(cfg.Profiles[i])
-}
-
-// applyProfile 把配置的方向填入两个目录框，并把配置名记为本次运行的声明来源。
-// 界面方向从这一刻起与配置逐字一致；手改目录框会破坏这个一致性，运行前会被拒绝。
-func applyProfile(p state.Profile) {
-	if p.SrcDir == "" || p.DstDir == "" {
-		msgBox("配置「"+p.Name+"」缺少方向，请先在配置管理里补全。", mbOk|mbIconError)
-		return
-	}
-	if !dirExists(p.SrcDir) || !dirExists(p.DstDir) {
-		msgBox("配置「"+p.Name+"」的目录当前不可用：\n"+p.SrcDir+"\n"+p.DstDir, mbOk|mbIconError)
-		return
-	}
-	setText(hEditSrc, p.SrcDir)
-	setText(hEditDst, p.DstDir)
-	curProfile = p.Name
-	setText(hStatus, profileLine(p))
-}
-
 // profileLine 是状态栏与日志里表示“哪个配置、什么方向”的同一句话。
 func profileLine(p state.Profile) string {
 	return "配置：" + p.Name + "　" + p.SrcDir + " → " + p.DstDir
@@ -1370,7 +1307,7 @@ func profileLine(p state.Profile) string {
 // 期望方向会传给引擎做二次比对，这一层只负责人与提示。
 func directionCheck(cfg *state.Config, profile, src, dst string) (expectSrc, expectDst, reason string) {
 	if profile == "" {
-		return "", "", "本次方向没有对应的配置。\r\n\r\n请先从「配置」菜单选择一条配置；若要使用当前目录，请到「配置管理」里保存成配置。"
+		return "", "", "本次方向没有对应的配置。\r\n\r\n请先通过「配置管理…」应用一条配置；当前目录若还没保存过，在里面保存成配置并应用即可。"
 	}
 	_, p := cfg.FindProfile(profile)
 	if p == nil {
@@ -1384,7 +1321,12 @@ func directionCheck(cfg *state.Config, profile, src, dst string) (expectSrc, exp
 }
 
 // directionCard 是每次运行前的方向确认卡，正文只引用即将执行的参数。
-func directionCard(profile, src, dst string) string {
+// dry 为真时说明本次只读比对、不写入，末句也换成比对口径，避免与「开始同步」混淆。
+func directionCard(profile, src, dst string, dry bool) string {
+	if dry {
+		return fmt.Sprintf("配置：%s\n\n输入目录：%s\n输出目录：%s\n\n本次只读取两侧内容做比对，不写入任何文件。\n\n确认开始比对吗？",
+			profile, src, dst)
+	}
 	return fmt.Sprintf("配置：%s\n\n输入目录（只读）：%s\n输出目录（镜像覆盖）：%s\n\n确认开始同步吗？", profile, src, dst)
 }
 
@@ -1858,7 +1800,6 @@ func cfgSaveForm(owner syscall.Handle, applying bool) bool {
 	}
 	cfgRefreshList(name)
 	cfgFillForm(name)
-	rebuildProfileMenu(cfgDlgCfg)
 	setText(hStatus, "已保存配置："+name)
 	return true
 }
@@ -1885,7 +1826,6 @@ func cfgDeleteCurrent(owner syscall.Handle) {
 		setText(hEditSrc, "")
 		setText(hEditDst, "")
 	}
-	rebuildProfileMenu(cfgDlgCfg)
 	cfgDlgSel = ""
 	if len(cfgDlgCfg.Profiles) > 0 {
 		cfgDlgSel = cfgDlgCfg.Profiles[0].Name
@@ -2006,9 +1946,14 @@ func flushUI() {
 		pSendMessageW.Call(uintptr(hProgress), pbmSetMarquee, 0, 0)
 		pSendMessageW.Call(uintptr(hProgress), pbmSetRange32, 0, uintptr(total))
 		pSendMessageW.Call(uintptr(hProgress), pbmSetPos, uintptr(cur), 0)
-		if ph == phaseCalc {
+		switch ph {
+		case phaseCalc:
 			setText(hStatus, "正在计算文件哈希…")
-		} else {
+		case phaseCopy:
+			setText(hStatus, "正在复制文件…")
+		case phaseVerify:
+			setText(hStatus, "正在复读校验写入结果…")
+		default:
 			setText(hStatus, fmt.Sprintf("正在处理 %d / %d 个文件", cur, total))
 		}
 	}
@@ -2095,13 +2040,14 @@ func onCreate() {
 		create("STATIC", text, wsChild|wsVisible, x, y, w, 22, 0)
 	}
 
+	// 目录框与浏览按钮的右端与下方进度条、日志区右端对齐（776）
 	label("输入目录", 16, 18, 74)
-	hEditSrc = create("EDIT", "", wsChild|wsVisible|wsTabStop|wsBorder|esAutohscroll, 96, 16, 544, 26, idEditSrc)
-	hBtnBrowseSrc = create("BUTTON", "浏览…", wsChild|wsVisible|wsTabStop|bsPushbutton, 648, 16, 56, 26, idBSrc)
+	hEditSrc = create("EDIT", "", wsChild|wsVisible|wsTabStop|wsBorder|esAutohscroll, 96, 16, 616, 26, idEditSrc)
+	hBtnBrowseSrc = create("BUTTON", "浏览…", wsChild|wsVisible|wsTabStop|bsPushbutton, 720, 16, 56, 26, idBSrc)
 
 	label("输出目录", 16, 52, 74)
-	hEditDst = create("EDIT", "", wsChild|wsVisible|wsTabStop|wsBorder|esAutohscroll, 96, 50, 544, 26, idEditDst)
-	hBtnBrowseDst = create("BUTTON", "浏览…", wsChild|wsVisible|wsTabStop|bsPushbutton, 648, 50, 56, 26, idBDst)
+	hEditDst = create("EDIT", "", wsChild|wsVisible|wsTabStop|wsBorder|esAutohscroll, 96, 50, 616, 26, idEditDst)
+	hBtnBrowseDst = create("BUTTON", "浏览…", wsChild|wsVisible|wsTabStop|bsPushbutton, 720, 50, 56, 26, idBDst)
 
 	hChkVerify = create("BUTTON", "写入后复读校验", wsChild|wsVisible|wsTabStop|bsAutoCheckbox, 96, 86, 124, 22, idChkVer)
 	hChkFull = create("BUTTON", "忽略修改时间，全量比对", wsChild|wsVisible|wsTabStop|bsAutoCheckbox, 236, 86, 180, 22, idChkFull)
@@ -2124,7 +2070,7 @@ func onCreate() {
 	pSendMessageW.Call(uintptr(hLog), emSetLimitTxt, 2000000, 0)
 	setupLogColumns()
 
-	create("STATIC", "提示：先在「配置」菜单选择一条配置，再开始同步；同步只写输出目录，不会改动输入目录。",
+	create("STATIC", "提示：先通过「配置管理…」应用一条配置，再开始同步；同步只写输出目录，不会改动输入目录。",
 		wsChild|wsVisible, 16, 510, 760, 20, 0)
 
 	// 状态栏贴住窗口底边：先画边框条，再画文字，避免文字背景盖住边框
@@ -2144,9 +2090,8 @@ func onCreate() {
 			_ = state.SaveConfig(cfg)
 		}
 	}
-	rebuildProfileMenu(cfg)
-	// 不记忆上次选中的配置：启动时目录框为空，方向必须由人选一次
-	setText(hStatus, "请先从「配置」菜单选择一条配置")
+	// 不记忆上次选中的配置：启动时目录框为空，方向必须由人在配置管理里选一次
+	setText(hStatus, "请先通过「配置管理…」应用一条配置")
 	pSetTimer.Call(uintptr(mainHwnd), timerID, 120, 0)
 }
 
@@ -2165,10 +2110,6 @@ func wndProc(hwnd syscall.Handle, m uint32, wParam, lParam uintptr) uintptr {
 
 	case wmCommand:
 		id := int(wParam & 0xFFFF)
-		if id >= idProfileBase {
-			applyProfileByIndex(id - idProfileBase)
-			return 0
-		}
 		switch id {
 		case idBSrc:
 			if d := browseFolder("选择输入目录"); d != "" {

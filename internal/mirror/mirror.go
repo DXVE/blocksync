@@ -31,8 +31,16 @@ const ConfirmMarker = "需要确认后才会开始写入"
 // 界面据此区分“正在处理”与“已处理完”，不把它算进进度。
 const DoneMarker = "完成"
 
-// CalcMarker 是哈希计算行的状态词：整文件读取开始前打印，界面据此切换状态栏阶段。
+// CalcMarker 是整文件读取行的状态词：读取开始前打印，界面据此切换状态栏阶段。
 const CalcMarker = "哈希计算"
+
+// CopyMarker 是新增文件的读取行状态词：该文件没有被比对对象，这一遍读就是复制本身，
+// 哈希在复制途中顺带算出，因此不称「哈希计算」，界面据此提示正在复制。
+const CopyMarker = "复制"
+
+// VerifyMarker 是写后复读校验行的状态词：写入结束后立刻重读整个目标文件，
+// 大文件这段可能持续数分钟且中间没有其他输出，界面据此提示正在校验。
+const VerifyMarker = "校验"
 
 // ResultPattern 匹配 sync 结束时的汇总行，供界面提取改动数量与读写量。
 var ResultPattern = regexp.MustCompile(`完成(（测试比对）)?：扫描 (\d+) 个，改动 (\d+) 个，删除 (\d+) 个；读取 (\d+(?:\.\d+)? (?:B|KiB|MiB|GiB|TiB))，(?:预计需)?写入 (\d+(?:\.\d+)? (?:B|KiB|MiB|GiB|TiB))`)
@@ -337,16 +345,22 @@ func Run(o Options) (*Report, error) {
 			dstIdx.LB == uint32(o.LB) && dstIdx.SB == uint32(o.SB)
 
 		// 任何整文件读取开始前先出一行：大文件要读几分钟，否则界面只有开始提示。
-		// 读取量为 0 时（空文件、无需重扫的目标）不会实际读盘，不输出这一行。
+		// 目标缺失时本轮必然整份写入：源索引可用则按全量区间复制，不可用则边读边复制，
+		// 两者都是读一遍源、写一遍目标，状态词统一用「复制」。
+		fullCopy := !o.DryRun && !dstExists
 		readSize := int64(0)
-		if !srcFresh {
+		if !srcFresh || fullCopy {
 			readSize = f.Size
 		}
 		if dstExists && !dstFresh && dstEntry.Size > readSize {
 			readSize = dstEntry.Size
 		}
 		if readSize > 0 {
-			fmt.Fprintf(out, "[%d/%d] %s  %s  %s\n", i+1, total, CalcMarker, f.Rel, scan.FormatSize(uint64(readSize)))
+			marker := CalcMarker
+			if fullCopy {
+				marker = CopyMarker
+			}
+			fmt.Fprintf(out, "[%d/%d] %s  %s  %s\n", i+1, total, marker, f.Rel, scan.FormatSize(uint64(readSize)))
 		}
 
 		if dstExists {
@@ -424,14 +438,17 @@ func Run(o Options) (*Report, error) {
 				}
 			}
 		}
-		fmt.Fprintf(out, "[%d/%d] %s  %s", i+1, total, status, f.Rel)
+		// 整行一次写出：stdout 与 stderr 由不同协程落盘，分段写会被另一路插入
+		var line strings.Builder
+		fmt.Fprintf(&line, "[%d/%d] %s  %s", i+1, total, status, f.Rel)
 		if srcWhy != "" {
-			fmt.Fprintf(out, "  （%s）", srcWhy)
+			fmt.Fprintf(&line, "  （%s）", srcWhy)
 		}
 		if detail != "" {
-			fmt.Fprintf(out, "  %s", detail)
+			fmt.Fprintf(&line, "  %s", detail)
 		}
-		fmt.Fprintln(out)
+		line.WriteString("\n")
+		fmt.Fprint(out, line.String())
 
 		if needWrite {
 			rep.BytesWritten += changedBytes
@@ -449,6 +466,9 @@ func Run(o Options) (*Report, error) {
 					rep.BytesRead += changedBytes
 				}
 				if o.Verify {
+					// 整份重读目标可能持续数分钟，先出一行说明当前动作。
+					// 带 [i/N] 与结果行同号：界面就地替换同一行显示「校验」，完成行再替换回来。
+					fmt.Fprintf(out, "[%d/%d] %s  %s  %s\n", i+1, total, VerifyMarker, f.Rel, scan.FormatSize(uint64(newIdx.Size)))
 					got, err := scan.ScanFull(absDstFile, o.LB, o.SB, w)
 					if err != nil {
 						return nil, fmt.Errorf("校验 %s 失败: %w", f.Rel, err)

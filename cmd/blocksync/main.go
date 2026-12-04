@@ -82,7 +82,7 @@ func runCLI(args []string) int {
 			opt.path = p
 		}
 	}
-	stop, err := startLogTee(opt.path, opt.note)
+	stop, err := startLogTee(opt.path, opt.note, opt.merged)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "提示：日志文件不可用（%v），本次只输出到终端\n", err)
 	} else if opt.path != "" && isTerminal(os.Stderr) {
@@ -149,15 +149,17 @@ func dispatch(args []string) int {
 	return 0
 }
 
-// logOptions 是本进程的日志去向：显式路径与文件头备注。
+// logOptions 是本进程的日志去向：显式路径、文件头备注、两路是否已合并。
 type logOptions struct {
-	rest []string
-	path string
-	note string
+	rest   []string
+	path   string
+	note   string
+	merged bool
 }
 
-// takeLogOptions 取出全局选项 --log-file 与内部选项 --log-note。
-// --log-note 由图形界面传入，在文件头记下选中的配置名等上下文。
+// takeLogOptions 取出全局选项 --log-file 与内部选项 --log-note、--log-merged。
+// --log-note 由图形界面传入，在文件头记下选中的配置名等上下文；
+// --log-merged 表示标准输出与标准错误指向同一个管道，写日志时合并成一路以保序。
 func takeLogOptions(args []string) (opt logOptions, err error) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -179,6 +181,8 @@ func takeLogOptions(args []string) (opt logOptions, err error) {
 			}
 			opt.note = args[i+1]
 			i++
+		case a == "--log-merged":
+			opt.merged = true
 		default:
 			opt.rest = append(opt.rest, a)
 		}

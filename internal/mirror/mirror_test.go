@@ -468,10 +468,9 @@ func TestProgressLinesGetDoneMarker(t *testing.T) {
 				next = ProgressPattern.FindStringSubmatch(lines[i+1])
 			}
 			switch {
-			case strings.HasPrefix(status, CalcMarker):
-				if next == nil || next[1] != m[1] || strings.HasPrefix(strings.TrimSpace(next[3]), DoneMarker) ||
-					strings.HasPrefix(strings.TrimSpace(next[3]), CalcMarker) {
-					t.Fatalf("哈希计算行后应紧跟同号结果行，实际输出:\n%s", out.String())
+			case strings.HasPrefix(status, CalcMarker), strings.HasPrefix(status, CopyMarker):
+				if next == nil || next[1] != m[1] || strings.HasPrefix(strings.TrimSpace(next[3]), DoneMarker) {
+					t.Fatalf("读取行后应紧跟同号结果行，实际输出:\n%s", out.String())
 				}
 				calcs++
 			case strings.HasPrefix(status, DoneMarker):
@@ -537,8 +536,9 @@ func TestProgressLineFormat(t *testing.T) {
 	}
 
 	first := runOut()
-	if want := "[1/1] " + CalcMarker + "  a.bin  " + scan.FormatSize(uint64(len(data))); !strings.Contains(first, want) {
-		t.Fatalf("缺少哈希计算行 %q，实际输出:\n%s", want, first)
+	// 新增文件没有比对对象，这一遍读就是复制本身，状态词用「复制」
+	if want := "[1/1] " + CopyMarker + "  a.bin  " + scan.FormatSize(uint64(len(data))); !strings.Contains(first, want) {
+		t.Fatalf("缺少复制行 %q，实际输出:\n%s", want, first)
 	}
 	if want := "[1/1] 新增  a.bin  " + scan.FormatSize(uint64(len(data))); !strings.Contains(first, want) {
 		t.Fatalf("新增行应只写文件体积 %q，实际输出:\n%s", want, first)
@@ -628,5 +628,93 @@ func TestBytesReadIncludesRangesAndVerify(t *testing.T) {
 	}
 	if rep.BytesWritten > 2*uint64(tSB) {
 		t.Fatalf("写入量应接近一个细块，实际 %d", rep.BytesWritten)
+	}
+}
+
+// 逐文件结果行必须一次写出：stdout 与 stderr 由不同协程落盘，分段写会被另一路插入。
+func TestProgressLineWrittenInOneCall(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	dst := filepath.Join(dir, "dst")
+	write(t, filepath.Join(src, "a.bin"), rnd(20<<10, 21))
+	write(t, filepath.Join(src, "b.bin"), rnd(8<<10, 22))
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &writeRecorder{}
+	if _, err := Run(Options{
+		Source: src, Target: dst, LB: tLB, SB: tSB,
+		DryRun: true, Excludes: scan.DefaultExcludes, Out: w,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range w.calls {
+		if !strings.HasPrefix(call, "[") {
+			continue
+		}
+		if !strings.HasSuffix(call, "\n") {
+			t.Fatalf("逐文件行被拆成多次写出：%q", call)
+		}
+	}
+}
+
+// writeRecorder 记录每次 Write 的完整参数，用于检查一行是否一次写出。
+type writeRecorder struct{ calls []string }
+
+func (w *writeRecorder) Write(p []byte) (int, error) {
+	w.calls = append(w.calls, string(p))
+	return len(p), nil
+}
+
+// 写后校验开始前必须出一行提示：整份重读可能持续数分钟，期间不能没有任何输出。
+func TestVerifyEmitsProgressLine(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	dst := filepath.Join(dir, "dst")
+	write(t, filepath.Join(src, "a.bin"), rnd(16<<10, 31))
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if _, err := Run(Options{
+		Source: src, Target: dst, LB: tLB, SB: tSB,
+		Verify: true, Excludes: scan.DefaultExcludes, Out: &out,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := "[1/1] " + VerifyMarker + "  a.bin  " + scan.FormatSize(16<<10)
+	if !strings.Contains(out.String(), want) {
+		t.Fatalf("校验前应输出提示行 %q，实际输出:\n%s", want, out.String())
+	}
+	// 校验行必须排在结果行之后、完成行之前
+	text := out.String()
+	iVerify := strings.Index(text, VerifyMarker)
+	iResult := strings.Index(text, "] 新增  a.bin")
+	iDone := strings.Index(text, "] 完成  a.bin")
+	if !(iResult >= 0 && iResult < iVerify && iVerify < iDone) {
+		t.Fatalf("校验行位置不符（result=%d verify=%d done=%d）:\n%s", iResult, iVerify, iDone, text)
+	}
+}
+
+// 不开启校验时不应输出校验行。
+func TestNoVerifyLineWithoutVerify(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	dst := filepath.Join(dir, "dst")
+	write(t, filepath.Join(src, "a.bin"), rnd(8<<10, 32))
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if _, err := Run(Options{
+		Source: src, Target: dst, LB: tLB, SB: tSB,
+		Excludes: scan.DefaultExcludes, Out: &out,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), VerifyMarker) {
+		t.Fatalf("未开启 --verify 不应输出校验行:\n%s", out.String())
 	}
 }

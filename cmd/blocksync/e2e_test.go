@@ -736,3 +736,34 @@ func TestSyncRejectsMissingDirWithoutCreating(t *testing.T) {
 		t.Fatalf("目标目录不应被改动: %v %q", err, b)
 	}
 }
+
+// 合并模式（GUI 子进程）下，标准输出与标准错误写入同一日志时行序必须与终端一致。
+func TestLogMergedKeepsOrder(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	_, a, b := setup(t)
+	writeFile(t, filepath.Join(a, "a.txt"), []byte("alpha"))
+	// 源侧带 .blocksync，触发「按排除规则跳过」这条 stdout 输出
+	writeFile(t, filepath.Join(a, ".blocksync", "marker"), []byte("x"))
+	if err := os.MkdirAll(b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	logPath := filepath.Join(t.TempDir(), "merged.log")
+	out := run(t, "sync", a, b, "--yes", testLBArg, testSBArg,
+		"--log-file", logPath, "--log-merged")
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logText := string(data)
+	// 逐文件行必须完整：不得被 stdout 的跳过提示劈开
+	if strings.Contains(logText, "a.txt按排除规则") {
+		t.Fatalf("逐文件行被 stdout 输出插入:\n%s", logText)
+	}
+	// 跳过提示应在逐文件行之后出现（与终端顺序一致）
+	skipIdx := strings.Index(logText, "按排除规则跳过")
+	lastRowIdx := strings.LastIndex(logText, "] 完成  a.txt")
+	if skipIdx < 0 || lastRowIdx < 0 || skipIdx < lastRowIdx {
+		t.Fatalf("日志行序与终端不一致:\n%s\n--- 终端 ---\n%s", logText, out)
+	}
+}

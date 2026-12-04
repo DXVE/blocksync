@@ -16,10 +16,11 @@ import (
 var logDetail io.Writer
 
 // startLogTee 把本进程的标准输出与标准错误同时写进日志文件。
-// 两路各建一条管道以保留 stdout/stderr 的区分（重定向语义不变），文件写入串行化。
+// merged 为真时表示两者的目标本来就是同一个管道（图形界面），此时合并成一条管道拷贝，
+// 保证两路的先后顺序；否则各建一条以保留 stdout/stderr 的区分（重定向语义不变）。
 // note 非空时紧跟文件头写一行备注，用于记录图形界面选中的配置名等上下文。
 // 返回的收尾函数写入退出码并关闭文件；path 为空时返回 (nil, nil)。
-func startLogTee(path, note string) (stop func(code int), err error) {
+func startLogTee(path, note string, merged bool) (stop func(code int), err error) {
 	if path == "" {
 		return nil, nil
 	}
@@ -41,6 +42,27 @@ func startLogTee(path, note string) (stop func(code int), err error) {
 
 	locked := &lockedWriter{w: f}
 	oldOut, oldErr := os.Stdout, os.Stderr
+
+	if merged {
+		r, w, err := os.Pipe()
+		if err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		os.Stdout, os.Stderr = w, w
+		logDetail = locked
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() { defer wg.Done(); _, _ = io.Copy(io.MultiWriter(oldOut, locked), r) }()
+		return func(code int) {
+			_ = w.Close()
+			wg.Wait()
+			fmt.Fprintf(f, "===== 结束：退出码 %d =====\n", code)
+			logDetail = nil
+			_ = f.Close()
+		}, nil
+	}
+
 	outR, outW, err := os.Pipe()
 	if err != nil {
 		_ = f.Close()
