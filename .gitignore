@@ -35,3 +35,6 @@ desktop.ini
 .DS_Store
 .idea/
 .vscode/
+
+# 本地文档
+/docs/

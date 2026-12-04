@@ -6,8 +6,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -101,6 +104,8 @@ func dispatch(args []string) int {
 		err = cmdSetup(args[1:])
 	case "verify":
 		err = cmdVerify(args[1:])
+	case "__hold":
+		err = cmdHold(args[1:])
 	case "version", "-v", "--version":
 		fmt.Println("blocksync " + version.Version)
 		return 0
@@ -441,7 +446,9 @@ func cmdSync(args []string) error {
 	workers := fs.Int("workers", 0, "")
 	lb := fs.Int64("lb", index.DefaultLBSize, "")
 	sb := fs.Int64("sb", index.DefaultSBSize, "")
-	if err := parseFlags(fs, args, "workers", "lb", "sb"); err != nil {
+	expectSrc := fs.String("expect-src", "", "")
+	expectDst := fs.String("expect-dst", "", "")
+	if err := parseFlags(fs, args, "workers", "lb", "sb", "expect-src", "expect-dst"); err != nil {
 		return err
 	}
 
@@ -450,6 +457,15 @@ func cmdSync(args []string) error {
 	}
 	src := filepath.Clean(fs.Arg(0))
 	dst := filepath.Clean(fs.Arg(1))
+
+	// 两侧目录必须已存在：加锁会在目录下建 .blocksync，晚于此处校验就会把写错的路径造出来，
+	// 随后扫描到空源目录，按镜像语义把目标清空。
+	for _, p := range []string{src, dst} {
+		st, err := os.Stat(p)
+		if err != nil || !st.IsDir() {
+			return fmt.Errorf("目录不存在: %s", p)
+		}
+	}
 
 	if err := mirror.CheckRoots(src, dst); err != nil {
 		return err
@@ -471,6 +487,14 @@ func cmdSync(args []string) error {
 
 	if !*quiet {
 		fmt.Printf("输入：%s\n输出：%s\n", src, dst)
+	}
+	// 只读占用要在写入前完成：先锁住输入侧，再开始同步
+	if !*dry {
+		h, err := startHold(src)
+		if err != nil {
+			return err
+		}
+		defer h.stop()
 	}
 	progress := os.Stderr
 	if *quiet {
@@ -494,6 +518,9 @@ func cmdSync(args []string) error {
 		Out:             progress,
 		AllowMassDelete: *allowMassDelete,
 		Confirm:         confirm,
+		ExpectSrc:       *expectSrc,
+		ExpectDst:       *expectDst,
+		Protected:       []string{src},
 	})
 	if err != nil {
 		return err
@@ -519,6 +546,80 @@ func cmdSync(args []string) error {
 	fmt.Printf("\n完成：扫描 %d 个，改动 %d 个，删除 %d 个；读取 %s，写入 %s，耗时 %s\n",
 		rep.FilesScanned, rep.FilesChanged, rep.FilesDeleted,
 		scan.FormatSize(rep.BytesRead), scan.FormatSize(rep.BytesWritten), elapsed)
+	return nil
+}
+
+// ---------- 只读占用守护进程 ----------
+
+// holdProc 是守护进程的句柄；关闭 stdin 即通知它释放占用。
+type holdProc struct {
+	cmd   *exec.Cmd
+	stdin io.WriteCloser
+}
+
+// startHold 把 dir 里的数据文件只读占用起来，占用完成后才返回。
+// 占用由独立进程持有，同步进程本身即使逻辑出错也无法解开。
+func startHold(dir string) (*holdProc, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("无法定位自身可执行文件，未做只读保护: %w", err)
+	}
+	cmd := exec.Command(exe, "__hold", dir)
+	cmd.Stderr = os.Stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("无法启动只读保护进程: %w", err)
+	}
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		_ = stdin.Close()
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("只读保护未就绪: %w", err)
+	}
+	f := strings.Fields(line)
+	if len(f) != 3 || f[0] != "ready" {
+		_ = stdin.Close()
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("只读保护返回了意外输出: %s", strings.TrimSpace(line))
+	}
+	if n, _ := strconv.Atoi(f[2]); n > 0 {
+		fmt.Fprintf(os.Stderr, "提示：%d 个文件正被其他程序占用，未能加只读保护\n", n)
+	}
+	return &holdProc{cmd: cmd, stdin: stdin}, nil
+}
+
+// stop 结束占用并回收子进程。
+func (h *holdProc) stop() {
+	_ = h.stdin.Close()
+	_ = h.cmd.Wait()
+}
+
+// cmdHold 是守护进程入口：只读占用目录，等父进程关闭管道后释放。
+func cmdHold(args []string) error {
+	if len(args) != 1 {
+		return errors.New("用法: blocksync __hold <目录>")
+	}
+	dir := filepath.Clean(args[0])
+	// 目录不存在时不做占用，交给后面的参数校验给出准确提示
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+		fmt.Println("ready 0 0")
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		return nil
+	}
+	held, skipped, err := mirror.Hold(dir)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("ready %d %d\n", held, skipped)
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	mirror.Release()
 	return nil
 }
 

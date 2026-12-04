@@ -603,3 +603,50 @@ func TestPingPongStaysSilent(t *testing.T) {
 	}
 	assertTreesEqual(t, a, b)
 }
+
+// 界面声明的方向与参数相反时必须停在入口，目标目录不留任何痕迹。
+func TestExpectDirectionMismatchStopsBeforeWriting(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(src, "a.txt"), rnd(2048, 1))
+
+	out := runExpectFail(t, "sync", src, dst, testLBArg, testSBArg,
+		"--expect-src", dst, "--expect-dst", src)
+	if !strings.Contains(out, "方向与配置方向不一致") {
+		t.Fatalf("错误信息不含方向说明:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "a.txt")); !os.IsNotExist(err) {
+		t.Fatalf("被拒绝的运行不应写入任何数据文件")
+	}
+	if strings.Contains(out, "同步任务开始") {
+		t.Fatalf("被拒绝的运行不应进入同步阶段：%s", out)
+	}
+}
+
+// 方向一致时正常执行，只读占用不影响读取输入侧。
+func TestExpectDirectionMatchRuns(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(src, "a.txt"), rnd(2048, 2))
+
+	run(t, "sync", src, dst, testLBArg, testSBArg, "--yes",
+		"--expect-src", src, "--expect-dst", dst)
+	assertTreesEqual(t, src, dst)
+}
+
+// 参数里的目录必须已存在：写错的路径不能被加锁顺带创建出来。
+// 否则源目录打错时会扫到空目录，按镜像语义把目标清空。
+func TestSyncRejectsMissingDirWithoutCreating(t *testing.T) {
+	root := t.TempDir()
+	gone := filepath.Join(root, "typo")
+	writeFile(t, filepath.Join(root, "dst", "keep.txt"), []byte("keep"))
+
+	out := runExpectFail(t, "sync", gone, filepath.Join(root, "dst"), "--yes")
+	if !strings.Contains(out, "目录不存在") {
+		t.Fatalf("应提示目录不存在:\n%s", out)
+	}
+	if _, err := os.Stat(gone); !os.IsNotExist(err) {
+		t.Fatalf("被拒绝的路径不应被创建: %s", gone)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "dst", "keep.txt")); err != nil || string(b) != "keep" {
+		t.Fatalf("目标目录不应被改动: %v %q", err, b)
+	}
+}

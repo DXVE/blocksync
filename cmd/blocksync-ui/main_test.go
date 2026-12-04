@@ -558,52 +558,44 @@ func newTestEdit(text string) syscall.Handle {
 	return syscall.Handle(h)
 }
 
-// 上次运行方向存在且两侧目录都在时必须原样恢复，即使它不属于任何配置、
-// 且与生效配置方向相反——否则重启会把用户手动交换的方向静默改回。
-// 方向是唯一状态：启动时按 SrcDir→DstDir 原样回填，不存在第二条来源。
-func TestStartupDirsUsesConfigDirection(t *testing.T) {
-	root := t.TempDir()
-	a := filepath.Join(root, "a")
-	b := filepath.Join(root, "b")
-	for _, d := range []string{a, b} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
+// 方向必须来自已选配置：未选、配置不存在、手改目录框三种情况都要拒绝。
+func TestDirectionCheck(t *testing.T) {
+	cfg := &state.Config{Profiles: []state.Profile{{Name: "备份", SrcDir: `S:\src`, DstDir: `C:\dst`}}}
+	cases := []struct {
+		name     string
+		profile  string
+		src, dst string
+		pass     bool
+	}{
+		{"方向一致", "备份", `S:\src`, `C:\dst`, true},
+		{"大小写与尾斜杠", "备份", `s:\src\`, `C:\dst`, true},
+		{"未选配置", "", `S:\src`, `C:\dst`, false},
+		{"配置不存在", "恢复", `S:\src`, `C:\dst`, false},
+		{"方向相反", "备份", `C:\dst`, `S:\src`, false},
+		{"只有一侧不同", "备份", `S:\other`, `C:\dst`, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			es, ed, reason := directionCheck(cfg, c.profile, c.src, c.dst)
+			if got := reason == ""; got != c.pass {
+				t.Fatalf("通过=%v，期望 %v（理由：%s）", got, c.pass, reason)
+			}
+			if c.pass && (es != `S:\src` || ed != `C:\dst`) {
+				t.Fatalf("通过时应返回配置方向，实际 %s→%s", es, ed)
+			}
+			if !c.pass && reason == "" {
+				t.Fatal("拒绝时必须给出理由")
+			}
+		})
+	}
+}
+
+// 方向确认卡的正文必须写出真实方向与哪一侧会被写。
+func TestDirectionCardShowsDirection(t *testing.T) {
+	body := directionCard("备份", `S:\src`, `C:\dst`)
+	for _, want := range []string{"备份", `S:\src`, `C:\dst`, "只读", "覆盖与删除"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("确认卡缺少 %q:\n%s", want, body)
 		}
-	}
-	cfg := &state.Config{SrcDir: b, DstDir: a}
-	if gotS, gotD := startupDirs(cfg); gotS != b || gotD != a {
-		t.Fatalf("应按配置方向 %s→%s 回填，实际 %s→%s", b, a, gotS, gotD)
-	}
-}
-
-// 方向里的目录不存在时不回填，避免把失效路径塞进输入框。
-func TestStartupDirsEmptyWhenDirGone(t *testing.T) {
-	root := t.TempDir()
-	a := filepath.Join(root, "a")
-	b := filepath.Join(root, "b")
-	if err := os.MkdirAll(a, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	gone := filepath.Join(root, "gone")
-	cfg := &state.Config{SrcDir: gone, DstDir: b}
-	if gotS, gotD := startupDirs(cfg); gotS != "" || gotD != "" {
-		t.Fatalf("目录不存在时不应回填，实际 %s→%s", gotS, gotD)
-	}
-}
-
-// 记录方向写的是生效方向本身，因为方向只有这一份状态。
-func TestRememberDirsWritesConfigDirection(t *testing.T) {
-	t.Setenv("LOCALAPPDATA", t.TempDir())
-	cfg := &state.Config{SrcDir: `C:\a`, DstDir: `E:\a`}
-	if err := state.SaveConfig(cfg); err != nil {
-		t.Fatal(err)
-	}
-	rememberDirs(`E:\a`, `C:\a`)
-	got, err := state.LoadConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.SrcDir != `E:\a` || got.DstDir != `C:\a` {
-		t.Fatalf("应把方向写到生效字段，实际 src=%q dst=%q", got.SrcDir, got.DstDir)
 	}
 }

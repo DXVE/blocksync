@@ -56,6 +56,15 @@ type Options struct {
 	AllowMassDelete bool
 	// Confirm 首次同步或需要删除时征求用户同意；为 nil 表示不询问。
 	Confirm func(Plan) (bool, error)
+
+	// ExpectSrc/ExpectDst 是界面声明的期望方向；非空时要求与本次参数逐字有序一致。
+	// 界面显示的与实际执行的由同一处裁决，界面上写错方向也执行不了。
+	ExpectSrc, ExpectDst string
+	// Protected 是本次已被只读占用的目录，仅用于把系统报错翻译成可读提示。
+	Protected []string
+
+	// protected 是 Protected 规范化后的结果，由 Run 开头填充。
+	protected []string
 }
 
 // Plan 写入前对本次同步的估算，只依据文件列表与元数据，不读取文件内容。
@@ -143,6 +152,15 @@ type Report struct {
 
 // Run 把 Source 目录镜像到 Target 目录。
 func Run(o Options) (*Report, error) {
+	if o.ExpectSrc != "" || o.ExpectDst != "" {
+		if o.ExpectSrc == "" || o.ExpectDst == "" {
+			return nil, errors.New("方向校验参数不完整：期望的输入目录与输出目录必须成对提供")
+		}
+		if !state.SameDirection(o.Source, o.Target, o.ExpectSrc, o.ExpectDst) {
+			return nil, fmt.Errorf("本次方向与配置方向不一致，已停止：\n  本次参数：%s → %s\n  配置方向：%s → %s\n要启用这个方向，请先把它保存为配置",
+				o.Source, o.Target, o.ExpectSrc, o.ExpectDst)
+		}
+	}
 	if !scan.ValidateBlocks(o.LB, o.SB) {
 		return nil, fmt.Errorf("块大小非法：粗块 %d 必须大于细块 %d 且能被其整除", o.LB, o.SB)
 	}
@@ -171,6 +189,11 @@ func Run(o Options) (*Report, error) {
 	dstRoot, err := canonicalPath(o.Target)
 	if err != nil {
 		return nil, err
+	}
+	for _, p := range o.Protected {
+		if r, err := canonicalPath(p); err == nil {
+			o.protected = append(o.protected, r)
+		}
 	}
 
 	srcStore := index.NewStore(state.Dir(o.Source))
@@ -320,7 +343,7 @@ func Run(o Options) (*Report, error) {
 			}
 			nf, err := scan.CopyFull(absSrcFile, absDstFile, o.LB, o.SB)
 			if err != nil {
-				return nil, fmt.Errorf("写入 %s 失败: %w", f.Rel, err)
+				return nil, fmt.Errorf("写入 %s 失败%s: %w", f.Rel, o.protectHint(absDstFile), err)
 			}
 			newIdx = nf
 			copied = true
@@ -387,7 +410,7 @@ func Run(o Options) (*Report, error) {
 						return nil, err
 					}
 					if err := copyRanges(absSrcFile, absDstFile, ranges, int64(newIdx.Size), f.MtimeNano); err != nil {
-						return nil, fmt.Errorf("写入 %s 失败: %w", f.Rel, err)
+						return nil, fmt.Errorf("写入 %s 失败%s: %w", f.Rel, o.protectHint(absDstFile), err)
 					}
 					rep.BytesRead += changedBytes
 				}
@@ -440,7 +463,7 @@ func Run(o Options) (*Report, error) {
 			return nil, err
 		}
 		if err := os.Remove(abs); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("删除 %s 失败: %w", f.Rel, err)
+			return nil, fmt.Errorf("删除 %s 失败%s: %w", f.Rel, o.protectHint(abs), err)
 		}
 		_ = dstStore.Delete(f.Rel)
 		markDone(idx, f.Rel)
@@ -539,6 +562,18 @@ func isWithin(root, p string) bool {
 // guardTarget 在每次删除前独立校验：不得落在输入目录，且必须在输出目录内。
 func (o *Options) guardTarget(abs, srcRoot, dstRoot string) error {
 	return guardLocation(abs, srcRoot, dstRoot, false)
+}
+
+// protectHint 返回写入失败时的补充说明：目标落在只读占用目录内时注明原因。
+// 判定本身由系统在打开文件时完成，这里只负责把拒绝访问翻译成人话。
+func (o *Options) protectHint(abs string) string {
+	p := normalizePath(abs)
+	for _, root := range o.protected {
+		if isWithin(root, p) {
+			return "（该目录处于只读保护，写入被拒绝）"
+		}
+	}
+	return ""
 }
 
 // guardWriteTarget 在每次写入前校验位置，并拒绝有多个硬链接的目标文件：

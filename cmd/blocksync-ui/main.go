@@ -59,6 +59,9 @@ var (
 	pCreateMenu              = user32.NewProc("CreateMenu")
 	pCreatePopupMenu         = user32.NewProc("CreatePopupMenu")
 	pAppendMenuW             = user32.NewProc("AppendMenuW")
+	pDeleteMenu              = user32.NewProc("DeleteMenu")
+	pGetMenuItemCount        = user32.NewProc("GetMenuItemCount")
+	pDrawMenuBar             = user32.NewProc("DrawMenuBar")
 	pLoadCursorW             = user32.NewProc("LoadCursorW")
 	pGetSystemMetrics        = user32.NewProc("GetSystemMetrics")
 	pSetWindowPos            = user32.NewProc("SetWindowPos")
@@ -146,9 +149,14 @@ const (
 	idYes         = 6
 	mbDefButton2  = 0x00000100
 
-	mfString    = 0x00000000
-	mfPopup     = 0x00000010
-	mfSeparator = 0x00000800
+	// idProfileBase 是「配置」菜单里每条配置的命令号起点，其余编号顺延。
+	idProfileBase = 4000
+
+	mfString     = 0x00000000
+	mfPopup      = 0x00000010
+	mfSeparator  = 0x00000800
+	mfByPosition = 0x00000400
+	mfGrayed     = 0x00000001
 
 	swShow = 5
 
@@ -289,7 +297,6 @@ const (
 	idStatus   = 1012
 	idProg     = 1013
 	idLog      = 1014
-	idSwap     = 1015
 	idOpenSrc  = 1016
 	idCfgMgr   = 1018
 	idOpenLogs = 1019
@@ -325,13 +332,15 @@ var (
 
 	hEditSrc, hEditDst            syscall.Handle
 	hBtnBrowseSrc, hBtnBrowseDst  syscall.Handle
-	hBtnSwap                      syscall.Handle
 	hChkVerify, hChkFull          syscall.Handle
 	hBtnSync, hBtnDry, hBtnCancel syscall.Handle
 	hBtnCfgMgr                    syscall.Handle
 	hStatus, hProgress, hLog      syscall.Handle
-	hMeasureDC                    uintptr // 日志区字体度量用，读取协程独占
-	logColWidth                   int     // 文件列可用像素宽度
+	hMenuCfg                      syscall.Handle
+	// curProfile 是本次运行选中的配置名；启动时为空，不跨启动记忆。
+	curProfile  string
+	hMeasureDC  uintptr // 日志区字体度量用，读取协程独占
+	logColWidth int     // 文件列可用像素宽度
 
 	mu         sync.Mutex
 	logQueue   []logEvent
@@ -1038,40 +1047,40 @@ func lockExists(dir string) bool {
 	return err == nil
 }
 
-// rememberDirs 把本次实际使用的方向写入生效方向；写失败不影响本次同步。
-// 方向是唯一的持久状态，界面启动、配置应用都只认它。
-func rememberDirs(src, dst string) {
-	cfg, err := state.LoadConfig()
-	if err != nil || cfg == nil {
-		return
-	}
-	if state.SameDirection(cfg.SrcDir, cfg.DstDir, src, dst) {
-		return
-	}
-	cfg.SrcDir, cfg.DstDir = src, dst
-	_ = state.SaveConfig(cfg)
-}
-
-// rememberCurrentDirs 读取两个目录框并把方向写回持久状态；任一侧为空时不写。
-func rememberCurrentDirs() {
-	src, dst := currentDirs()
-	if src == "" || dst == "" {
-		return
-	}
-	rememberDirs(src, dst)
-}
-
 // ---------- 执行 ----------
 
 func startRun(dry, verify, full, force, allowMass bool) {
 	src := strings.TrimSpace(getText(hEditSrc))
 	dst := strings.TrimSpace(getText(hEditDst))
 	if src == "" || dst == "" {
-		msgBox("请先选择输入目录和输出目录。", mbOk|mbIconError)
+		msgBox("请先从「配置」菜单选择一条配置。", mbOk|mbIconError)
 		return
 	}
 	if strings.EqualFold(filepath.Clean(src), filepath.Clean(dst)) {
 		msgBox("输入目录和输出目录不能是同一个。", mbOk|mbIconError)
+		return
+	}
+	// 方向必须来自已保存的配置：手输、粘贴、浏览选目录都只是草稿，不是人的确认
+	if curProfile == "" {
+		msgBox("本次方向没有对应的配置。\n\n请先从「配置」菜单选择一条配置；若要使用当前目录，请到「配置管理」里保存成配置。",
+			mbOk|mbIconError)
+		return
+	}
+	cfg, err := state.LoadConfig()
+	if err != nil || cfg == nil {
+		msgBox("读取配置失败，已停止。", mbOk|mbIconError)
+		return
+	}
+	expectSrc, expectDst, reason := directionCheck(cfg, curProfile, src, dst)
+	if reason != "" {
+		if expectSrc == "" && expectDst == "" {
+			curProfile = ""
+		}
+		msgBox(reason, mbOk|mbIconError)
+		return
+	}
+	// 每次运行都过一道方向确认：卡片正文只引用即将执行的参数
+	if msgBox(directionCard(curProfile, src, dst), mbYesNo|mbIconWarning) != idYes {
 		return
 	}
 	exe, cleanup, err := ensureExe()
@@ -1080,7 +1089,8 @@ func startRun(dry, verify, full, force, allowMass bool) {
 		return
 	}
 
-	args := []string{"sync", src, dst}
+	args := []string{"sync", src, dst,
+		"--expect-src", expectSrc, "--expect-dst", expectDst}
 	if dry {
 		args = append(args, "--dry-run")
 	}
@@ -1098,8 +1108,6 @@ func startRun(dry, verify, full, force, allowMass bool) {
 	}
 	lastSrc, lastDst = src, dst
 	lastDry, lastVerify, lastFull, lastForce, lastMass = dry, verify, full, force, allowMass
-	// 记下本次实际方向，供下次启动恢复，避免手动交换后在重启时被静默改回
-	rememberDirs(src, dst)
 
 	mu.Lock()
 	progCur, progTotal, progKnown = 0, 0, false
@@ -1121,7 +1129,8 @@ func startRun(dry, verify, full, force, allowMass bool) {
 		}
 	}
 	// 日志文件里记下本次运行的边界，事后可按运行定位
-	appendLogFile(fmt.Sprintf("===== %s  %s  %s -> %s%s =====", time.Now().Format("2006-01-02 15:04:05"), runVerb(dry), src, dst, runOptions(verify, full, force, allowMass)))
+	appendLogFile(fmt.Sprintf("===== %s  %s  配置=%s  %s -> %s%s =====", time.Now().Format("2006-01-02 15:04:05"), runVerb(dry), curProfile, src, dst, runOptions(verify, full, force, allowMass)))
+	appendLog("配置：" + curProfile + "　" + src + " → " + dst)
 	if logLen() > 0 {
 		appendLog("")
 	}
@@ -1294,7 +1303,6 @@ func setRunningUI(on bool) {
 	enable(hBtnDry, !on)
 	enable(hBtnBrowseSrc, !on)
 	enable(hBtnBrowseDst, !on)
-	enable(hBtnSwap, !on)
 	enable(hBtnCfgMgr, !on)
 	enable(hBtnCancel, on)
 	enable(hEditSrc, !on)
@@ -1303,9 +1311,13 @@ func setRunningUI(on bool) {
 	enable(hChkFull, !on)
 }
 
-// buildMenu 创建菜单栏：打开目录收进菜单，比对与同步留在主界面。
+// buildMenu 创建菜单栏：目录操作与配置选择收进菜单，比对与同步留在主界面。
 func buildMenu() syscall.Handle {
 	menu, _, _ := pCreateMenu.Call()
+
+	cfgMenu, _, _ := pCreatePopupMenu.Call()
+	hMenuCfg = syscall.Handle(cfgMenu)
+	pAppendMenuW.Call(menu, mfPopup, cfgMenu, uintptr(unsafe.Pointer(u16("配置"))))
 
 	dir, _, _ := pCreatePopupMenu.Call()
 	pAppendMenuW.Call(dir, mfString, idOpenSrc, uintptr(unsafe.Pointer(u16("打开原目录"))))
@@ -1315,6 +1327,95 @@ func buildMenu() syscall.Handle {
 	pAppendMenuW.Call(menu, mfPopup, dir, uintptr(unsafe.Pointer(u16("目录"))))
 
 	return syscall.Handle(menu)
+}
+
+// rebuildProfileMenu 按当前配置列表重填「配置」菜单：每条配置一项，末尾是管理入口。
+// 菜单项的命令号按 idProfileBase + 下标生成，下标与 Profiles 顺序一致。
+func rebuildProfileMenu(cfg *state.Config) {
+	if hMenuCfg == 0 {
+		return
+	}
+	for {
+		n, _, _ := pGetMenuItemCount.Call(uintptr(hMenuCfg))
+		if int32(n) <= 0 {
+			break
+		}
+		pDeleteMenu.Call(uintptr(hMenuCfg), 0, mfByPosition)
+	}
+	items := 0
+	if cfg != nil {
+		for i, p := range cfg.Profiles {
+			if p.SrcDir == "" || p.DstDir == "" {
+				continue
+			}
+			pAppendMenuW.Call(uintptr(hMenuCfg), mfString, uintptr(idProfileBase+i),
+				uintptr(unsafe.Pointer(u16(p.Name))))
+			items++
+		}
+	}
+	if items == 0 {
+		pAppendMenuW.Call(uintptr(hMenuCfg), mfString|mfGrayed, 0,
+			uintptr(unsafe.Pointer(u16("（尚无配置）"))))
+	}
+	pAppendMenuW.Call(uintptr(hMenuCfg), mfSeparator, 0, 0)
+	pAppendMenuW.Call(uintptr(hMenuCfg), mfString, idCfgMgr, uintptr(unsafe.Pointer(u16("配置管理…"))))
+	if mainHwnd != 0 {
+		pDrawMenuBar.Call(uintptr(mainHwnd))
+	}
+}
+
+// applyProfileByIndex 把「配置」菜单里第 i 条配置填入主界面。
+func applyProfileByIndex(i int) {
+	cfg, err := state.LoadConfig()
+	if err != nil || cfg == nil || i < 0 || i >= len(cfg.Profiles) {
+		msgBox("读取配置失败，请重试。", mbOk|mbIconError)
+		return
+	}
+	applyProfile(cfg.Profiles[i])
+}
+
+// applyProfile 把配置的方向填入两个目录框，并把配置名记为本次运行的声明来源。
+// 界面方向从这一刻起与配置逐字一致；手改目录框会破坏这个一致性，运行前会被拒绝。
+func applyProfile(p state.Profile) {
+	if p.SrcDir == "" || p.DstDir == "" {
+		msgBox("配置「"+p.Name+"」缺少方向，请先在配置管理里补全。", mbOk|mbIconError)
+		return
+	}
+	if !dirExists(p.SrcDir) || !dirExists(p.DstDir) {
+		msgBox("配置「"+p.Name+"」的目录当前不可用：\n"+p.SrcDir+"\n"+p.DstDir, mbOk|mbIconError)
+		return
+	}
+	setText(hEditSrc, p.SrcDir)
+	setText(hEditDst, p.DstDir)
+	curProfile = p.Name
+	setText(hStatus, profileLine(p))
+}
+
+// profileLine 是状态栏与日志里表示“哪个配置、什么方向”的同一句话。
+func profileLine(p state.Profile) string {
+	return "配置：" + p.Name + "　" + p.SrcDir + " → " + p.DstDir
+}
+
+// directionCheck 核对本次方向是否来自已选配置，返回期望方向与拒绝理由（理由为空即通过）。
+// 期望方向会传给引擎做二次比对，这一层只负责人与提示。
+func directionCheck(cfg *state.Config, profile, src, dst string) (expectSrc, expectDst, reason string) {
+	if profile == "" {
+		return "", "", "本次方向没有对应的配置。\r\n\r\n请先从「配置」菜单选择一条配置；若要使用当前目录，请到「配置管理」里保存成配置。"
+	}
+	_, p := cfg.FindProfile(profile)
+	if p == nil {
+		return "", "", "配置「" + profile + "」已不存在，请重新选择。"
+	}
+	if !state.SameDirection(src, dst, p.SrcDir, p.DstDir) {
+		return p.SrcDir, p.DstDir, "方向与配置不一致，已停止：\r\n\r\n配置：" + p.SrcDir + " → " + p.DstDir +
+			"\r\n当前：" + src + " → " + dst + "\r\n\r\n请重新选择配置，或把当前方向保存为新配置。"
+	}
+	return p.SrcDir, p.DstDir, ""
+}
+
+// directionCard 是每次运行前的方向确认卡，正文只引用即将执行的参数。
+func directionCard(profile, src, dst string) string {
+	return fmt.Sprintf("配置：%s\n\n本次同步：\n  %s\n  （只读）\n  ↓\n  %s\n  （会被镜像覆盖与删除）\n\n确认开始同步吗？", profile, src, dst)
 }
 
 // openFolder 用资源管理器打开指定目录。
@@ -1446,7 +1547,8 @@ func openConfigDialog() {
 	if shown && cfgApplied.ok {
 		setText(hEditSrc, cfgApplied.src)
 		setText(hEditDst, cfgApplied.dst)
-		setText(hStatus, "已应用配置："+cfgApplied.name)
+		curProfile = cfgApplied.name
+		setText(hStatus, profileLine(state.Profile{Name: cfgApplied.name, SrcDir: cfgApplied.src, DstDir: cfgApplied.dst}))
 	}
 	bringToFront(mainHwnd)
 }
@@ -1724,6 +1826,13 @@ func cfgSaveForm(owner syscall.Handle, applying bool) bool {
 		msgBoxOwner(owner, "输入目录和输出目录不能是同一个。", mbOk|mbIconError)
 		return false
 	}
+	// 存下一条指向不存在目录的配置，之后每次选它都会失败，所以先挡住
+	for _, p := range []string{src, dst} {
+		if !dirExists(p) {
+			msgBoxOwner(owner, "目录不存在或不可用：\r\n"+p, mbOk|mbIconError)
+			return false
+		}
+	}
 	if err := validateExcludeText(exText); err != nil {
 		msgBoxOwner(owner, err.Error(), mbOk|mbIconError)
 		return false
@@ -1734,15 +1843,18 @@ func cfgSaveForm(owner syscall.Handle, applying bool) bool {
 	if _, old := cfgDlgCfg.FindProfile(oldName); old != nil {
 		oldSrc, oldDst = old.SrcDir, old.DstDir
 	}
-	// 应用前核对方向：主界面已按反方向摆好目录时，应用会把同步方向整体翻转，
-	// 反向那一次会以另一侧为准覆盖当前侧，必须让用户显式确认。
+	// 保存前把方向摆到人眼前：手输与粘贴不算确认，这一步才是表态的地方。
+	// 主界面已按反方向摆好目录时额外提醒：反向那一刻会以另一侧为准覆盖当前侧。
+	body := fmt.Sprintf("即将保存配置：%s\r\n\r\n  %s\r\n  （只读）\r\n  ↓\r\n  %s\r\n  （会被镜像覆盖与删除）",
+		name, src, dst)
 	if applying && reversedFromMain(src, dst) {
 		curSrc, curDst := currentDirs()
-		body := fmt.Sprintf("主界面当前方向：%s → %s\r\n该配置方向：%s → %s\r\n\r\n确认要应用这个配置吗？",
+		body += fmt.Sprintf("\r\n\r\n注意：与主界面当前方向相反\r\n  主界面：%s → %s\r\n  该配置：%s → %s\r\n应用后主界面方向将翻转为配置方向。",
 			curSrc, curDst, src, dst)
-		if msgBoxOwner(owner, body, mbYesNo|mbIconWarning|mbDefButton2) != idYes {
-			return false
-		}
+	}
+	body += "\r\n\r\n确认保存吗？"
+	if msgBoxOwner(owner, body, mbYesNo|mbIconWarning|mbDefButton2) != idYes {
+		return false
 	}
 	cfgDlgCfg.SetProfile(oldName, state.Profile{Name: name, SrcDir: src, DstDir: dst})
 	cfgDlgCfg.MigrateExcludes(oldSrc, oldDst, src, dst, name)
@@ -1762,6 +1874,7 @@ func cfgSaveForm(owner syscall.Handle, applying bool) bool {
 	}
 	cfgRefreshList(name)
 	cfgFillForm(name)
+	rebuildProfileMenu(cfgDlgCfg)
 	setText(hStatus, "已保存配置："+name)
 	return true
 }
@@ -1783,6 +1896,12 @@ func cfgDeleteCurrent(owner syscall.Handle) {
 		return
 	}
 	setText(hStatus, "已删除配置："+name)
+	if strings.EqualFold(curProfile, name) {
+		curProfile = ""
+		setText(hEditSrc, "")
+		setText(hEditDst, "")
+	}
+	rebuildProfileMenu(cfgDlgCfg)
 	cfgDlgSel = ""
 	if len(cfgDlgCfg.Profiles) > 0 {
 		cfgDlgSel = cfgDlgCfg.Profiles[0].Name
@@ -2001,8 +2120,6 @@ func onCreate() {
 	hEditDst = create("EDIT", "", wsChild|wsVisible|wsTabStop|wsBorder|esAutohscroll, 96, 50, 544, 26, idEditDst)
 	hBtnBrowseDst = create("BUTTON", "浏览…", wsChild|wsVisible|wsTabStop|bsPushbutton, 648, 50, 56, 26, idBDst)
 
-	hBtnSwap = create("BUTTON", "交换", wsChild|wsVisible|wsTabStop|bsPushbutton, 712, 16, 64, 60, idSwap)
-
 	hChkVerify = create("BUTTON", "写入后复读校验", wsChild|wsVisible|wsTabStop|bsAutoCheckbox, 96, 86, 124, 22, idChkVer)
 	hChkFull = create("BUTTON", "忽略修改时间，全量比对", wsChild|wsVisible|wsTabStop|bsAutoCheckbox, 236, 86, 180, 22, idChkFull)
 	pSendMessageW.Call(uintptr(hChkVerify), bmSetCheck, 1, 0) // 复读校验默认勾选
@@ -2024,7 +2141,7 @@ func onCreate() {
 	pSendMessageW.Call(uintptr(hLog), emSetLimitTxt, 2000000, 0)
 	setupLogColumns()
 
-	create("STATIC", "提示：同步只写输出目录，不会改动输入目录；同步前请先关闭正在读写这些文件的程序。",
+	create("STATIC", "提示：先在「配置」菜单选择一条配置，再开始同步；同步只写输出目录，不会改动输入目录。",
 		wsChild|wsVisible, 16, 510, 760, 20, 0)
 
 	// 状态栏贴住窗口底边：先画边框条，再画文字，避免文字背景盖住边框
@@ -2043,29 +2160,11 @@ func onCreate() {
 		if changed {
 			_ = state.SaveConfig(cfg)
 		}
-		// 优先回填上次实际使用的方向（可能经过手动交换），其次才是生效配置的目录
-		src, dst := startupDirs(cfg)
-		if src != "" {
-			setText(hEditSrc, src)
-		}
-		if dst != "" {
-			setText(hEditDst, dst)
-		}
 	}
+	rebuildProfileMenu(cfg)
+	// 不记忆上次选中的配置：启动时目录框为空，方向必须由人选一次
+	setText(hStatus, "请先从「配置」菜单选择一条配置")
 	pSetTimer.Call(uintptr(mainHwnd), timerID, 120, 0)
-}
-
-// startupDirs 返回界面启动时应回填的方向。方向是唯一的持久状态（Config.SrcDir/DstDir），
-// 界面显示、配置应用、实际运行都读写同一份，不存在第二处可能漂移的来源。
-// 目录已不存在时返回空串，避免回填出不存在的路径。
-func startupDirs(cfg *state.Config) (string, string) {
-	if cfg == nil || cfg.SrcDir == "" || cfg.DstDir == "" {
-		return "", ""
-	}
-	if !dirExists(cfg.SrcDir) || !dirExists(cfg.DstDir) {
-		return "", ""
-	}
-	return cfg.SrcDir, cfg.DstDir
 }
 
 // dirExists 判断路径是否为仍存在的目录。
@@ -2082,26 +2181,22 @@ func wndProc(hwnd syscall.Handle, m uint32, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmCommand:
-		switch int(wParam & 0xFFFF) {
+		id := int(wParam & 0xFFFF)
+		if id >= idProfileBase {
+			applyProfileByIndex(id - idProfileBase)
+			return 0
+		}
+		switch id {
 		case idBSrc:
 			if d := browseFolder("选择输入目录"); d != "" {
 				setText(hEditSrc, d)
 			}
-			rememberCurrentDirs()
 			bringToFront(mainHwnd)
 		case idBDst:
 			if d := browseFolder("选择输出目录"); d != "" {
 				setText(hEditDst, d)
 			}
-			rememberCurrentDirs()
 			bringToFront(mainHwnd)
-		case idSwap:
-			a, b := getText(hEditSrc), getText(hEditDst)
-			setText(hEditSrc, b)
-			setText(hEditDst, a)
-			// 交换就是改变方向，立即写回唯一的方向状态，重启后保持
-			rememberDirs(strings.TrimSpace(b), strings.TrimSpace(a))
-			setText(hStatus, "已交换输入与输出目录")
 		case idSync, idDry:
 			if running {
 				return 0
