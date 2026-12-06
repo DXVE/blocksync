@@ -3,6 +3,9 @@ name: CI
 
 on:
   push:
+    # 只声明 tags/tags-ignore 时 GitHub 不处理分支推送，必须先显式声明 branches
+    branches:
+      - '**'
     # v* tag 由 release.yml 负责测试与发版，这里跳过避免同一提交重复测试
     tags-ignore:
       - 'v*'
