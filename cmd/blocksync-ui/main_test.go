@@ -527,6 +527,57 @@ func TestDirectionCheck(t *testing.T) {
 	}
 }
 
+// 回归用例：方向由“选中的配置”与“界面上的目录”共同决定。
+// 界面目录来自另一条（反方向的）配置时，不能静默按选中的配置方向执行。
+func TestDirectionCheckCatchesConfigBoxMismatch(t *testing.T) {
+	defer setTestDirs(`S:\src`, `C:\dst`)()
+	cfg := &state.Config{Profiles: []state.Profile{
+		{Name: "正向", SrcDir: `S:\src`, DstDir: `C:\dst`},
+		{Name: "反向", SrcDir: `C:\dst`, DstDir: `S:\src`},
+	}}
+	src, dst := currentDirs()
+	if _, _, reason := directionCheck(cfg, "正向", src, dst); reason != "" {
+		t.Fatalf("界面与选中配置同向时应通过：%s", reason)
+	}
+	if _, _, reason := directionCheck(cfg, "反向", src, dst); reason == "" {
+		t.Fatal("界面显示正向、选中反向配置时必须拒绝，不能静默按配置方向执行")
+	}
+}
+
+// 回归用例：配置在磁盘上被改成反向、主界面仍是旧方向时，运行前必须拒绝。
+func TestDirectionCheckRejectsProfileChangedOnDisk(t *testing.T) {
+	defer setTestDirs(`S:\src`, `C:\dst`)()
+	cfg := &state.Config{Profiles: []state.Profile{{Name: "备份", SrcDir: `C:\dst`, DstDir: `S:\src`}}}
+	src, dst := currentDirs()
+	if _, _, reason := directionCheck(cfg, "备份", src, dst); reason == "" {
+		t.Fatal("配置在磁盘上被改向后必须拒绝")
+	}
+}
+
+// 回归用例：传给引擎的参数必须始终带成对的方向声明；选项与日志参数按开关追加。
+func TestSyncArgsDeclareDirection(t *testing.T) {
+	args := syncArgs(`S:\src`, `C:\dst`, `S:\src`, `C:\dst`, true, true, true, true, true, `C:\logs\a.log`, "备份")
+	wantPrefix := []string{"sync", `S:\src`, `C:\dst`, "--expect-src", `S:\src`, "--expect-dst", `C:\dst`}
+	for i, w := range wantPrefix {
+		if i >= len(args) || args[i] != w {
+			t.Fatalf("参数前缀不符：%v", args)
+		}
+	}
+	joined := strings.Join(args, " ")
+	for _, flag := range []string{"--dry-run", "--verify", "--full", "--force", "--allow-mass-delete", "--log-merged"} {
+		if !strings.Contains(joined, flag) {
+			t.Fatalf("缺少 %s：%v", flag, args)
+		}
+	}
+	if !strings.Contains(joined, "配置：备份") {
+		t.Fatalf("日志备注应带配置名：%v", args)
+	}
+	plain := strings.Join(syncArgs(`S:\src`, `C:\dst`, `S:\src`, `C:\dst`, false, false, false, false, false, "", ""), " ")
+	if strings.Contains(plain, "--log-file") {
+		t.Fatalf("无日志路径时不应带 --log-file：%s", plain)
+	}
+}
+
 // 方向确认卡的正文必须写出真实方向与哪一侧会被写；比对模式不得出现同步口径。
 func TestDirectionCardShowsDirection(t *testing.T) {
 	body := directionCard("备份", `S:\src`, `C:\dst`, false)

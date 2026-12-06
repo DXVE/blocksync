@@ -338,8 +338,9 @@ func Run(o Options) (*Report, error) {
 			}
 		}
 
-		// 目标侧索引必须与目标文件现状一致，否则重扫，避免按过期哈希算区间
-		dstFresh := dstExists && dstIdx != nil &&
+		// 目标侧索引必须与目标文件现状一致，否则重扫，避免按过期哈希算区间；
+		// --full 时目标索引一并按失效处理，目标重读一遍再比对。
+		dstFresh := !o.Full && dstExists && dstIdx != nil &&
 			dstIdx.Size == uint64(dstEntry.Size) &&
 			dstIdx.MtimeNano == dstEntry.MtimeNano &&
 			dstIdx.LB == uint32(o.LB) && dstIdx.SB == uint32(o.SB)

@@ -718,3 +718,45 @@ func TestNoVerifyLineWithoutVerify(t *testing.T) {
 		t.Fatalf("未开启 --verify 不应输出校验行:\n%s", out.String())
 	}
 }
+
+// 目标内容在大小与 mtime 不变的情况下被改写时，普通同步按元数据判定为新鲜、不会发现；
+// --full 必须重扫目标，把差异写回。
+func TestFullRescansTargetDrift(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	data := rnd(200<<10, 91)
+	write(t, filepath.Join(src, "a.bin"), data)
+	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
+		t.Fatal(err)
+	}
+
+	dstFile := filepath.Join(dst, "a.bin")
+	st, err := os.Stat(dstFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 模拟保时间戳的外部改写：等长、mtime 不变
+	bad := append([]byte(nil), data...)
+	copy(bad[:1024], rnd(1024, 92))
+	if err := os.WriteFile(dstFile, bad, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(dstFile, st.ModTime(), st.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 普通同步不动目标：这是文档写明的元数据边界
+	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(dstFile); err != nil || bytes.Equal(got, data) {
+		t.Fatalf("前置条件不成立：普通同步不应修复目标: err=%v", err)
+	}
+
+	// --full 两侧索引都按失效处理：必须重扫目标并修复
+	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Full: true, Excludes: scan.DefaultExcludes}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(dstFile); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("--full 应重扫目标并修复漂移: err=%v", err)
+	}
+}

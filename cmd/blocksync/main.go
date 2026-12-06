@@ -824,5 +824,5 @@ func verifyDir(local string, workers int, quiet bool) error {
 		fmt.Printf("校验通过：%d 个文件与索引一致\n", len(files))
 		return nil
 	}
-	return fmt.Errorf("发现 %d 处不一致，可执行 blocksync repair 重建索引", bad)
+	return fmt.Errorf("发现 %d 处不一致：该目录若是同步输出侧，请从输入侧重新同步（可用 --full）修复；确认磁盘内容才是最新时，再执行 blocksync repair 重建索引", bad)
 }

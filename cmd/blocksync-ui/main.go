@@ -1049,28 +1049,7 @@ func startRun(dry, verify, full, force, allowMass bool) {
 		return
 	}
 
-	args := []string{"sync", src, dst,
-		"--expect-src", expectSrc, "--expect-dst", expectDst}
-	if dry {
-		args = append(args, "--dry-run")
-	}
-	if verify {
-		args = append(args, "--verify")
-	}
-	if full {
-		args = append(args, "--full")
-	}
-	if force {
-		args = append(args, "--force")
-	}
-	if allowMass {
-		args = append(args, "--allow-mass-delete")
-	}
-	// 日志由子进程写：界面对外只显示简洁内容，完整记录落在同一个文件里。
-	// --log-merged 告知子进程两路输出指向同一管道，写日志时合并成一路以保序。
-	if logPath != "" {
-		args = append(args, "--log-file", logPath, "--log-merged", "--log-note", "配置："+curProfile)
-	}
+	args := syncArgs(src, dst, expectSrc, expectDst, dry, verify, full, force, allowMass, logPath, curProfile)
 	lastSrc, lastDst = src, dst
 	lastDry, lastVerify, lastFull, lastForce, lastMass = dry, verify, full, force, allowMass
 
@@ -1328,6 +1307,30 @@ func directionCard(profile, src, dst string, dry bool) string {
 			profile, src, dst)
 	}
 	return fmt.Sprintf("配置：%s\n\n输入目录（只读）：%s\n输出目录（镜像覆盖）：%s\n\n确认开始同步吗？", profile, src, dst)
+}
+
+// syncArgs 组装一次运行的命令行参数。方向声明始终成对传入，引擎据此拒绝被改写的方向。
+func syncArgs(src, dst, expectSrc, expectDst string, dry, verify, full, force, allowMass bool, logPath, profile string) []string {
+	args := []string{"sync", src, dst, "--expect-src", expectSrc, "--expect-dst", expectDst}
+	if dry {
+		args = append(args, "--dry-run")
+	}
+	if verify {
+		args = append(args, "--verify")
+	}
+	if full {
+		args = append(args, "--full")
+	}
+	if force {
+		args = append(args, "--force")
+	}
+	if allowMass {
+		args = append(args, "--allow-mass-delete")
+	}
+	if logPath != "" {
+		args = append(args, "--log-file", logPath, "--log-merged", "--log-note", "配置："+profile)
+	}
+	return args
 }
 
 // openFolder 用资源管理器打开指定目录。
