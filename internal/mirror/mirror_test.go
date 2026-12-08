@@ -104,7 +104,7 @@ func TestCopyRangesDetectsShortSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	ranges := []scan.Range{{Off: 0, Len: 4096}, {Off: 4096, Len: 904}}
-	if err := copyRanges(src, dst, ranges, 5000, 0); err == nil {
+	if err := copyRanges(src, dst, ranges, 5000, 0, nil); err == nil {
 		t.Fatal("源文件短读应返回错误，实际静默写入了目标")
 	}
 }

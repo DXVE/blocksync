@@ -128,19 +128,17 @@ func TestMassDeleteHint(t *testing.T) {
 	}
 }
 
-// 确认框正文引用摘要的三行统计（含文件名）与方向可疑行；缺失时省略统计行，不阻断确认流程。
+// 确认框正文引用摘要的三行统计（含文件名）；缺失时省略统计行，不阻断确认流程。
 func TestConfirmDlgBody(t *testing.T) {
 	lines := []string{
 		"输入：A",
 		"准备从 A 同步到 B",
-		"方向可疑：输入端最新修改（2026-12-01 10:00:00）早于输出端（2026-12-02 09:00:00）",
 		"预计变更 9 个文件：a.vmdk、b.log …",
 		"预计删除 1 个文件：c.lck",
 	}
 	got := confirmDlgBody(`D:\工作资料\项目文件`, `E:\备份\项目文件`, lines)
 	want := "准备从 D:\\工作资料\\项目文件\n同步到 E:\\备份\\项目文件\n\n" +
 		"当前同步为镜像模式，请确认方向正确\n" +
-		"方向可疑：输入端最新修改（2026-12-01 10:00:00）早于输出端（2026-12-02 09:00:00）\n" +
 		"预计变更 9 个文件：a.vmdk、b.log …\n" +
 		"预计删除 1 个文件：c.lck\n\n确认继续吗？"
 	if got != want {
@@ -556,7 +554,7 @@ func TestDirectionCheckRejectsProfileChangedOnDisk(t *testing.T) {
 
 // 回归用例：传给引擎的参数必须始终带成对的方向声明；选项与日志参数按开关追加。
 func TestSyncArgsDeclareDirection(t *testing.T) {
-	args := syncArgs(`S:\src`, `C:\dst`, `S:\src`, `C:\dst`, true, true, true, true, true, `C:\logs\a.log`, "备份")
+	args := syncArgs(`S:\src`, `C:\dst`, `S:\src`, `C:\dst`, true, true, true, true, true, true, `C:\logs\a.log`, "备份")
 	wantPrefix := []string{"sync", `S:\src`, `C:\dst`, "--expect-src", `S:\src`, "--expect-dst", `C:\dst`}
 	for i, w := range wantPrefix {
 		if i >= len(args) || args[i] != w {
@@ -564,7 +562,7 @@ func TestSyncArgsDeclareDirection(t *testing.T) {
 		}
 	}
 	joined := strings.Join(args, " ")
-	for _, flag := range []string{"--dry-run", "--verify", "--full", "--force", "--allow-mass-delete", "--log-merged"} {
+	for _, flag := range []string{"--dry-run", "--verify", "--full", "--force", "--allow-mass-delete", "--allow-empty-source", "--log-merged"} {
 		if !strings.Contains(joined, flag) {
 			t.Fatalf("缺少 %s：%v", flag, args)
 		}
@@ -572,7 +570,7 @@ func TestSyncArgsDeclareDirection(t *testing.T) {
 	if !strings.Contains(joined, "配置：备份") {
 		t.Fatalf("日志备注应带配置名：%v", args)
 	}
-	plain := strings.Join(syncArgs(`S:\src`, `C:\dst`, `S:\src`, `C:\dst`, false, false, false, false, false, "", ""), " ")
+	plain := strings.Join(syncArgs(`S:\src`, `C:\dst`, `S:\src`, `C:\dst`, false, false, false, false, false, false, "", ""), " ")
 	if strings.Contains(plain, "--log-file") {
 		t.Fatalf("无日志路径时不应带 --log-file：%s", plain)
 	}

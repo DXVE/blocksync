@@ -52,10 +52,16 @@ const usageText = `blocksync ` + version.Version + ` —— 大目录/大文件�
   --lb BYTES    粗块大小，默认 4194304（4 MiB）
   --sb BYTES    细块大小，默认 32768（32 KiB），两端必须一致
   --force       忽略上次异常退出遗留的目录锁
-  --yes         跳过首次同步与删除前的确认（供脚本调用）
+  --yes         跳过首次同步与含删除时的人工确认（供脚本调用）
   --allow-mass-delete  删除数量超过安全上限时仍继续（确认无误再用）
+  --allow-empty-source 输入目录没有数据文件时仍继续（会清空输出目录）
+  --no-trash    删除直接抹掉，不先移入输出目录下的 .blocksync/trash
   --log-file P  把本次的全部输出（含进度与错误）另写一份到文件 P；不给时
                 sync/repair 自动写进本机日志目录
+
+镜像语义: 输出端同名的文件一律以输入为准覆盖，目标更长就按输入长度截短，
+不做“哪边更新”的判断。方向由参数或配置决定。删除的文件默认移入输出
+目录下的 .blocksync/trash/<时间>/，保留 30 天，可手工找回。
 
 源目录保护: 输入目录与输出目录相同、或互相包含时直接拒绝；每次写入与删除
 都会复核路径，确保不落在输入目录内。首次同步或需要删除文件时，会先列出计划
@@ -489,6 +495,8 @@ func cmdSync(args []string) error {
 	quiet := fs.Bool("quiet", false, "不输出逐文件进度")
 	yes := fs.Bool("yes", false, "跳过首次同步与删除前的确认")
 	allowMassDelete := fs.Bool("allow-mass-delete", false, "允许一次删除超过安全上限的文件数")
+	allowEmpty := fs.Bool("allow-empty-source", false, "输入目录没有数据文件时仍继续（会清空输出目录）")
+	noTrash := fs.Bool("no-trash", false, "删除直接抹掉，不先移入输出侧回收站")
 	workers := fs.Int("workers", 0, "")
 	lb := fs.Int64("lb", index.DefaultLBSize, "")
 	sb := fs.Int64("sb", index.DefaultSBSize, "")
@@ -552,21 +560,23 @@ func cmdSync(args []string) error {
 	}
 	start := time.Now()
 	rep, err := mirror.Run(mirror.Options{
-		Source:          src,
-		Target:          dst,
-		LB:              *lb,
-		SB:              *sb,
-		Workers:         *workers,
-		Full:            *full,
-		DryRun:          *dry,
-		Verify:          *verify,
-		Excludes:        loadExcludes(src, dst),
-		Out:             progress,
-		AllowMassDelete: *allowMassDelete,
-		Confirm:         confirm,
-		ExpectSrc:       *expectSrc,
-		ExpectDst:       *expectDst,
-		Protected:       []string{src},
+		Source:           src,
+		Target:           dst,
+		LB:               *lb,
+		SB:               *sb,
+		Workers:          *workers,
+		Full:             *full,
+		DryRun:           *dry,
+		Verify:           *verify,
+		Excludes:         loadExcludes(src, dst),
+		Out:              progress,
+		AllowMassDelete:  *allowMassDelete,
+		AllowEmptySource: *allowEmpty,
+		NoTrash:          *noTrash,
+		Confirm:          confirm,
+		ExpectSrc:        *expectSrc,
+		ExpectDst:        *expectDst,
+		Protected:        []string{src},
 	})
 	if err != nil {
 		return err

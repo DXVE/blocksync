@@ -354,8 +354,8 @@ var (
 	logPath      string // 本次界面会话的日志文件路径；由 CLI 子进程写入
 	logPathShown bool   // 日志文件路径是否已在界面上提示过
 
-	lastSrc, lastDst                                   string
-	lastDry, lastVerify, lastFull, lastForce, lastMass bool
+	lastSrc, lastDst                                              string
+	lastDry, lastVerify, lastFull, lastForce, lastMass, lastEmpty bool
 
 	hCfgDlg, hCfgList                  syscall.Handle
 	hCfgName, hCfgSrc, hCfgDst, hCfgEx syscall.Handle
@@ -1009,7 +1009,7 @@ func lockExists(dir string) bool {
 
 // ---------- 执行 ----------
 
-func startRun(dry, verify, full, force, allowMass bool) {
+func startRun(dry, verify, full, force, allowMass, allowEmpty bool) {
 	src := strings.TrimSpace(getText(hEditSrc))
 	dst := strings.TrimSpace(getText(hEditDst))
 	if src == "" || dst == "" {
@@ -1049,9 +1049,10 @@ func startRun(dry, verify, full, force, allowMass bool) {
 		return
 	}
 
-	args := syncArgs(src, dst, expectSrc, expectDst, dry, verify, full, force, allowMass, logPath, curProfile)
+	args := syncArgs(src, dst, expectSrc, expectDst, dry, verify, full, force, allowMass, allowEmpty, logPath, curProfile)
 	lastSrc, lastDst = src, dst
 	lastDry, lastVerify, lastFull, lastForce, lastMass = dry, verify, full, force, allowMass
+	lastEmpty = allowEmpty
 
 	mu.Lock()
 	progCur, progTotal, progKnown = 0, 0, false
@@ -1227,11 +1228,11 @@ func startRun(dry, verify, full, force, allowMass bool) {
 // planLinePattern 匹配 CLI 确认摘要里的三行统计，供确认框引用。
 var planLinePattern = regexp.MustCompile(`^(预计新增|预计变更|预计删除) (\d+) 个文件(.*)$`)
 
-// reversedLinePattern 匹配摘要里的方向可疑提示行。
-var reversedLinePattern = regexp.MustCompile(`^方向可疑：`)
-
 // massDeleteNumbersPattern 从 CLI 超量删除错误行提取删除数量与安全上限。
 var massDeleteNumbersPattern = regexp.MustCompile(`本次将删除 (\d+) 个文件.*?超过安全上限 (\d+)`)
+
+// emptySourcePattern 从 CLI 空输入错误行提取输出目录里的文件数。
+var emptySourcePattern = regexp.MustCompile(`会清空输出目录里的 (\d+) 个文件`)
 
 // confirmDlgBody 组装同步确认框正文：方向提醒 + 摘要里的统计行 + 确认句。
 // 统计行整行照抄（含文件名），解析不到时省略，明细仍在日志文件里。
@@ -1240,7 +1241,7 @@ func confirmDlgBody(src, dst string, lines []string) string {
 	var stats []string
 	for _, l := range lines {
 		t := strings.TrimSpace(l)
-		if planLinePattern.MatchString(t) || reversedLinePattern.MatchString(t) {
+		if planLinePattern.MatchString(t) {
 			stats = append(stats, t)
 		}
 	}
@@ -1310,7 +1311,7 @@ func directionCard(profile, src, dst string, dry bool) string {
 }
 
 // syncArgs 组装一次运行的命令行参数。方向声明始终成对传入，引擎据此拒绝被改写的方向。
-func syncArgs(src, dst, expectSrc, expectDst string, dry, verify, full, force, allowMass bool, logPath, profile string) []string {
+func syncArgs(src, dst, expectSrc, expectDst string, dry, verify, full, force, allowMass, allowEmpty bool, logPath, profile string) []string {
 	args := []string{"sync", src, dst, "--expect-src", expectSrc, "--expect-dst", expectDst}
 	if dry {
 		args = append(args, "--dry-run")
@@ -1326,6 +1327,9 @@ func syncArgs(src, dst, expectSrc, expectDst string, dry, verify, full, force, a
 	}
 	if allowMass {
 		args = append(args, "--allow-mass-delete")
+	}
+	if allowEmpty {
+		args = append(args, "--allow-empty-source")
 	}
 	if logPath != "" {
 		args = append(args, "--log-file", logPath, "--log-merged", "--log-note", "配置："+profile)
@@ -2000,7 +2004,18 @@ func flushUI() {
 				}
 				body += "请先确认输入、输出目录没有填反。确认后将继续执行删除。\r\n\r\n确认继续吗？"
 				if msgBox(body, mbYesNo|mbIconWarning|mbDefButton2) == idYes {
-					startRun(lastDry, lastVerify, lastFull, lastForce, true)
+					startRun(lastDry, lastVerify, lastFull, lastForce, true, lastEmpty)
+					return
+				}
+			}
+			if !lastDry && !lastEmpty && strings.Contains(joined, "没有任何数据文件") {
+				body := "输入目录里没有任何数据文件，镜像会把输出目录里的内容全部删除，已中止。\r\n\r\n"
+				if m := emptySourcePattern.FindStringSubmatch(joined); m != nil {
+					body += fmt.Sprintf("输出目录当前有 %s 个文件。\r\n", m[1])
+				}
+				body += "请先确认输入目录没有选错、移动硬盘已插好。确认输入确实应该为空时，才继续执行。\r\n\r\n确认继续吗？"
+				if msgBox(body, mbYesNo|mbIconWarning|mbDefButton2) == idYes {
+					startRun(lastDry, lastVerify, lastFull, lastForce, lastMass, true)
 					return
 				}
 			}
@@ -2016,7 +2031,7 @@ func flushUI() {
 				body.WriteString("\r\n请先关闭其它窗口，确认没有同步在运行，再选择「是」接管锁并重试；\r\n")
 				body.WriteString("不确定时请选「否」，等确认后再手动重试。")
 				if msgBox(body.String(), mbYesNo|mbIconWarning|mbDefButton2) == idYes {
-					startRun(lastDry, lastVerify, lastFull, true, lastMass)
+					startRun(lastDry, lastVerify, lastFull, true, lastMass, lastEmpty)
 					return
 				}
 			}
@@ -2132,7 +2147,7 @@ func wndProc(hwnd syscall.Handle, m uint32, wParam, lParam uintptr) uintptr {
 			f, _, _ := pSendMessageW.Call(uintptr(hChkFull), bmGetCheck, 0, 0)
 			verify := v != 0
 			full := f != 0
-			startRun(wParam&0xFFFF == idDry, verify, full, false, false)
+			startRun(wParam&0xFFFF == idDry, verify, full, false, false, false)
 		case idCancel:
 			if running && proc != nil && proc.Process != nil {
 				if msgBox("正在同步，确定要中止吗？\r\n\r\n已写入的部分不会回滚，重新运行会接着补齐。",

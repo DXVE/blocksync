@@ -19,10 +19,6 @@ import (
 
 const copyChunk = 4 << 20
 
-// mtimeSlack 是判定「目标端更新」的时间容差。跨文件系统回写 mtime 会被向上取整
-// （exFAT 10ms、FAT 2s），目标时间恒略大于源端；容差内视为同时，避免每次同步都误报。
-const mtimeSlack = int64(2 * time.Second)
-
 // ConfirmMarker 命令行在等待确认时打印的标记行；界面据此判断需要弹确认框。
 // 两侧共用同一常量，避免一处改字导致确认流程失效。
 const ConfirmMarker = "需要确认后才会开始写入"
@@ -62,6 +58,13 @@ type Options struct {
 
 	// AllowMassDelete 允许一次删除超过安全上限的数量的文件。
 	AllowMassDelete bool
+	// AllowEmptySource 允许在输入目录没有任何数据文件时继续，从而清空输出目录。
+	// 默认拒绝：路径写错、盘未插好、目录被清空时，镜像会把输出侧全部删掉。
+	AllowEmptySource bool
+	// NoTrash 关闭删除前的回收站：默认把待删除文件改名为
+	// 输出目录下 .blocksync/trash/<本轮时间>/<相对路径>，而不是直接抹掉。
+	// 改名在同一卷上是元数据操作，代价与删除相当，但保留了反悔余地。
+	NoTrash bool
 	// Confirm 首次同步或需要删除时征求用户同意；为 nil 表示不询问。
 	Confirm func(Plan) (bool, error)
 
@@ -75,30 +78,17 @@ type Options struct {
 	protected []string
 }
 
-// Plan 写入前对本次同步的估算，只依据文件列表与元数据，不读取文件内容。
+// Plan 写入前对本次同步的估算，只依据文件列表，不读取文件内容。
 type Plan struct {
 	Source, Target string
 	NewFiles       int
 	NewBytes       int64
 	ResizedFiles   int
 	ResizedBytes   int64
-	// TruncateFiles 目标端比源端更长、写入后会被截断的文件：这部分目标数据会丢失。
-	TruncateFiles int
-	TruncateBytes int64
-	// OverwriteFiles 目标自上次同步后被外部改动、本轮将被源端覆盖的文件。
-	// 判定与时间戳无关：目标是取「磁盘状态是否偏离它自己的索引」，因此保留时间戳、
-	// 时间精度截断、回拨 mtime 都绕不过去，方向写反时同样会落进这个计数。
-	OverwriteFiles int
-	OverwriteBytes int64
-	// ReversedDirs 汇总判定：输入目录的最新修改时间早于输出目录。正常方向源端应更新，
-	// 整体反过来多半是方向写反；与逐文件判定互补，兜住时间戳被保留等逐文件判不出的场合。
-	ReversedDirs bool
-	SrcLatest    int64
-	DstLatest    int64
-	CompareFiles int
-	DeleteFiles  int
-	DeleteBytes  int64
-	FirstRun     bool
+	CompareFiles   int
+	DeleteFiles    int
+	DeleteBytes    int64
+	FirstRun       bool
 
 	// 各类文件名的前若干个，供摘要列出；只存名字，计数以对应字段为准。
 	NewNames, ChangedNames, DeleteNames []string
@@ -117,14 +107,13 @@ func addName(dst *[]string, rel string) {
 // ErrCancelled 用户在确认阶段取消，未写入任何文件。
 var ErrCancelled = errors.New("已取消：未写入任何文件")
 
-// NeedsConfirm 首次同步、含删除、会截短目标、目标被外部改过将被覆盖，
-// 或输入目录整体比输出目录旧时才需要确认。后两条是最容易被忽略的丢数据路径：
-// 目标上的改动会被源端盖掉，而仅凭文件大小与删除数看不出方向可能写反。
+// NeedsConfirm 首次同步或含删除时才需要确认。两者都不涉及比较：
+// 前者看目标侧有没有索引目录，后者是删除计数。
 func (p Plan) NeedsConfirm() bool {
-	return p.FirstRun || p.DeleteFiles > 0 || p.TruncateFiles > 0 || p.OverwriteFiles > 0 || p.ReversedDirs
+	return p.FirstRun || p.DeleteFiles > 0
 }
 
-// Summary 生成给人看的计划摘要：方向、可选的方向可疑提示，以及新增/变更/删除三行。
+// Summary 生成给人看的计划摘要：方向与新增/变更/删除三行。
 // 文件名只列前若干项，完整清单与各类体积见日志文件里的 Details。
 func (p Plan) Summary() string {
 	var b strings.Builder
@@ -133,11 +122,6 @@ func (p Plan) Summary() string {
 		b.WriteString("（首次同步）")
 	}
 	b.WriteString("\n")
-	// 方向整体反序是触发确认的独立条件，此时三类计数可能全为 0，不能省略
-	if p.ReversedDirs {
-		fmt.Fprintf(&b, "方向可疑：输入端最新修改（%s）早于输出端（%s）\n",
-			formatTime(p.SrcLatest), formatTime(p.DstLatest))
-	}
 	line := func(kind string, n int, names []string) {
 		if n == 0 {
 			return
@@ -153,31 +137,21 @@ func (p Plan) Summary() string {
 	}
 	// 需比对的文件本轮未必真的写入，故「变更」是预计值
 	line("预计新增", p.NewFiles, p.NewNames)
-	line("预计变更", p.ResizedFiles+p.TruncateFiles+p.CompareFiles, p.ChangedNames)
+	line("预计变更", p.ResizedFiles+p.CompareFiles, p.ChangedNames)
 	line("预计删除", p.DeleteFiles, p.DeleteNames)
 	return b.String()
 }
 
-// Details 生成只写日志文件的计划明细：各类计数与体积、数据丢失的原因、两侧最新时刻。
+// Details 生成只写日志文件的计划明细：各类计数与体积。
 // 逐文件路径已在同一次运行的进度行里，这里不重复列出。
 func (p Plan) Details() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "计划：首次同步=%t 方向反序=%t\n", p.FirstRun, p.ReversedDirs)
-	fmt.Fprintf(&b, "  计数：新增=%d 大小变化=%d 需比对=%d 目标更长=%d 目标被改动=%d 删除=%d\n",
-		p.NewFiles, p.ResizedFiles, p.CompareFiles, p.TruncateFiles, p.OverwriteFiles, p.DeleteFiles)
-	fmt.Fprintf(&b, "  体积：新增=%s 大小变化=%s 目标更长=%s 目标被改动=%s 删除=%s\n",
+	fmt.Fprintf(&b, "计划：首次同步=%t\n", p.FirstRun)
+	fmt.Fprintf(&b, "  计数：新增=%d 大小变化=%d 需比对=%d 删除=%d\n",
+		p.NewFiles, p.ResizedFiles, p.CompareFiles, p.DeleteFiles)
+	fmt.Fprintf(&b, "  体积：新增=%s 大小变化=%s 删除=%s\n",
 		scan.FormatSize(uint64(p.NewBytes)), scan.FormatSize(uint64(p.ResizedBytes)),
-		scan.FormatSize(uint64(p.TruncateBytes)), scan.FormatSize(uint64(p.OverwriteBytes)),
 		scan.FormatSize(uint64(p.DeleteBytes)))
-	if p.TruncateFiles > 0 {
-		fmt.Fprintf(&b, "  原因：%d 个文件目标端更长，写入后末尾共 %s 会被丢弃\n",
-			p.TruncateFiles, scan.FormatSize(uint64(p.TruncateBytes)))
-	}
-	if p.OverwriteFiles > 0 {
-		fmt.Fprintf(&b, "  原因：%d 个文件的目标端自上次同步后被改动（共 %s），本次以源端为准覆盖\n",
-			p.OverwriteFiles, scan.FormatSize(uint64(p.OverwriteBytes)))
-	}
-	fmt.Fprintf(&b, "  时刻：输入最新=%s 输出最新=%s\n", formatTime(p.SrcLatest), formatTime(p.DstLatest))
 	return b.String()
 }
 
@@ -250,6 +224,12 @@ func Run(o Options) (*Report, error) {
 		return nil, fmt.Errorf("扫描输出目录失败: %w", err)
 	}
 
+	// 输入侧没有任何数据文件时，镜像语义会删光输出侧。源路径写错、盘未插好、
+	// 目录被误清空都长这样，而这时删除恰恰是最不该发生的动作，因此默认拒绝。
+	if !o.DryRun && len(srcFiles) == 0 && len(dstFiles) > 0 && !o.AllowEmptySource {
+		return nil, fmt.Errorf("输入目录没有任何数据文件（%s），继续会清空输出目录里的 %d 个文件，已停止。确认输入目录无误后，加 --allow-empty-source 重新执行", o.Source, len(dstFiles))
+	}
+
 	rep := &Report{Skipped: skipped}
 	inSrc := make(map[string]bool, len(srcFiles))
 	dstMap := make(map[string]scan.Entry, len(dstFiles))
@@ -259,11 +239,17 @@ func Run(o Options) (*Report, error) {
 	for _, f := range dstFiles {
 		dstMap[scan.PathKey(f.Rel)] = f
 	}
+	// 输入侧被跳过的条目（排除规则命中、符号链接、联接点、非普通文件）不代表
+	// 输出侧对应内容也是多余的：那些条目在源侧没有可比对象，删掉就再也回不来。
+	// 因此它们整棵子树都排除在删除清单之外。
+	keptBySkip := skippedPrefixes(skipped)
 	var dels []scan.Entry
 	for _, f := range dstFiles {
-		if !inSrc[scan.PathKey(f.Rel)] {
-			dels = append(dels, f)
+		key := scan.PathKey(f.Rel)
+		if inSrc[key] || hiddenFromSource(key, keptBySkip) {
+			continue
 		}
+		dels = append(dels, f)
 	}
 	w := scan.Workers(o.Workers)
 
@@ -379,8 +365,9 @@ func Run(o Options) (*Report, error) {
 
 		copied := false
 		var (
-			ranges []scan.Range
-			newIdx *index.File
+			ranges    []scan.Range
+			newIdx    *index.File
+			writeBase *index.File
 		)
 		if !o.DryRun && !dstExists && !srcFresh {
 			// 新文件且源索引不可信：一遍读取完成哈希与复制，避免再读一次源文件。
@@ -402,6 +389,7 @@ func Run(o Options) (*Report, error) {
 			// 长度不同也要逐块比对，不能整文件重写。
 			newIdx = srcIdx
 			ranges = scan.RangesAgainst(srcIdx, dstIdx)
+			writeBase = dstIdx
 		} else {
 			res, err := scan.ScanDiff(absSrcFile, o.LB, o.SB, dstIdx, w)
 			if err != nil {
@@ -409,6 +397,7 @@ func Run(o Options) (*Report, error) {
 			}
 			ranges = res.Ranges
 			newIdx = res.New
+			writeBase = dstIdx
 			rep.BytesRead += res.ScannedBytes
 		}
 
@@ -454,6 +443,7 @@ func Run(o Options) (*Report, error) {
 		if needWrite {
 			rep.BytesWritten += changedBytes
 			if !o.DryRun {
+				var srcTruth *index.File
 				if !copied {
 					if err := o.guardWriteTarget(absDstFile, srcRoot, dstRoot); err != nil {
 						return nil, err
@@ -461,11 +451,22 @@ func Run(o Options) (*Report, error) {
 					if err := ensureDistinct(absSrcFile, absDstFile); err != nil {
 						return nil, err
 					}
-					if err := copyRanges(absSrcFile, absDstFile, ranges, int64(newIdx.Size), f.MtimeNano); err != nil {
+					// 区间是按扫描时的源状态算的；源文件在运行期间被改写时，
+					// 读到的字节与区间不再是同一份内容，写下去就是新旧混杂。
+					if err := ensureSourceUnchanged(absSrcFile, f); err != nil {
+						return nil, fmt.Errorf("写入 %s 前复核失败: %w", f.Rel, err)
+					}
+					// 区间写入只覆盖变化块，其余字节沿用目标现状；目标如果在扫描后
+					// 被改动过，沿用下来的就不再是索引描述的内容，必须中止重来。
+					// 复核放在 copyRanges 打开目标句柄之后，避免检查与写入之间被替换。
+					if err := copyRanges(absSrcFile, absDstFile, ranges, int64(newIdx.Size), f.MtimeNano, writeBase); err != nil {
 						return nil, fmt.Errorf("写入 %s 失败%s: %w", f.Rel, o.protectHint(absDstFile), err)
 					}
 					rep.BytesRead += changedBytes
 				}
+				// 写后校验必须对照源文件的真实内容，而不是本轮使用的索引：
+				// 源索引可能因「保时间戳的原地改写」与源文件实际内容不符，
+				// 此时按索引写出的目标会与索引一致、却与源文件不一致。
 				if o.Verify {
 					// 整份重读目标可能持续数分钟，先出一行说明当前动作。
 					// 带 [i/N] 与结果行同号：界面就地替换同一行显示「校验」，完成行再替换回来。
@@ -475,8 +476,18 @@ func Run(o Options) (*Report, error) {
 						return nil, fmt.Errorf("校验 %s 失败: %w", f.Rel, err)
 					}
 					rep.BytesRead += got.ScannedBytes
-					if !got.New.EqualContent(newIdx) {
-						return nil, fmt.Errorf("校验失败：%s 写入后内容与源不一致", f.Rel)
+					if !copied {
+						truth, err := scan.ScanFull(absSrcFile, o.LB, o.SB, w)
+						if err != nil {
+							return nil, fmt.Errorf("校验 %s 失败: %w", f.Rel, err)
+						}
+						rep.BytesRead += truth.ScannedBytes
+						srcTruth = truth.New
+					} else {
+						srcTruth = newIdx
+					}
+					if !got.New.EqualContent(srcTruth) {
+						return nil, fmt.Errorf("校验失败：%s 写入后内容与源文件不一致（源索引可能已过期，请用 --full 重新比对）", f.Rel)
 					}
 				}
 			}
@@ -504,7 +515,15 @@ func Run(o Options) (*Report, error) {
 		markDone(i+1, f.Rel)
 	}
 
-	// 输出目录里多出来的文件按镜像语义删除
+	// 输出目录里多出来的文件按镜像语义删除。默认先移入输出侧回收站，
+	// 保留反悔余地；失去反悔能力需要显式 NoTrash。
+	var trash string
+	if !o.DryRun {
+		var err error
+		if trash, err = o.trashDir(); err != nil {
+			return nil, err
+		}
+	}
 	for j, f := range dels {
 		abs := filepath.Join(o.Target, filepath.FromSlash(f.Rel))
 		idx := len(srcFiles) + j + 1
@@ -517,7 +536,11 @@ func Run(o Options) (*Report, error) {
 		if err := o.guardTarget(abs, srcRoot, dstRoot); err != nil {
 			return nil, err
 		}
-		if err := os.Remove(abs); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if o.NoTrash {
+			if err := os.Remove(abs); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("删除 %s 失败%s: %w", f.Rel, o.protectHint(abs), err)
+			}
+		} else if err := moveToTrash(abs, trash, f.Rel); err != nil {
 			return nil, fmt.Errorf("删除 %s 失败%s: %w", f.Rel, o.protectHint(abs), err)
 		}
 		_ = dstStore.Delete(f.Rel)
@@ -540,7 +563,118 @@ func Run(o Options) (*Report, error) {
 	return rep, nil
 }
 
+// trashDir 返回本轮运行的回收站目录：输出目录下 .blocksync/trash/<时间戳>。
+// 放在输出侧是因为只有输出侧会被删除，且删除与改名在同一卷上，代价与删除相当。
+func (o *Options) trashDir() (string, error) {
+	if o.NoTrash {
+		return "", nil
+	}
+	parent := filepath.Join(state.Dir(o.Target), "trash")
+	pruneTrash(parent, time.Now())
+	root := filepath.Join(parent, time.Now().Format("20060102-150405"))
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return "", fmt.Errorf("无法建立回收站 %s（可加 --no-trash 直接删除）: %w", root, err)
+	}
+	return root, nil
+}
+
+// trashKeepDays 回收站保留天数；超期批次在下次删除前整体清理。
+const trashKeepDays = 30
+
+// pruneTrash 删除过期批次的回收站；目录名是批次创建时间，不解析时按修改时间。
+func pruneTrash(parent string, now time.Time) {
+	ents, err := os.ReadDir(parent)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		p := filepath.Join(parent, e.Name())
+		t, err := time.ParseInLocation("20060102-150405", e.Name(), time.Local)
+		if err != nil {
+			if info, ierr := e.Info(); ierr == nil {
+				t = info.ModTime()
+			}
+		}
+		if !t.IsZero() && now.Sub(t) > trashKeepDays*24*time.Hour {
+			_ = os.RemoveAll(p)
+		}
+	}
+}
+
+// moveToTrash 把待删除文件改名到回收站，保留相对路径层级，同名时加序号。
+// 改名失败（跨卷、无权限）时返回错误而不是退回直接删除：删除不可逆，
+// 宁可中止让调用方决定，也不在没有提示的情况下抹掉数据。
+func moveToTrash(abs, trashRoot, rel string) error {
+	if err := os.MkdirAll(trashRoot, 0o755); err != nil {
+		return err
+	}
+	dst := filepath.Join(trashRoot, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	for i := 1; ; i++ {
+		err := os.Rename(abs, dst)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		dst = filepath.Join(trashRoot, fmt.Sprintf("%s.%d", filepath.FromSlash(rel), i))
+	}
+}
+
 // ---------- 源目录保护 ----------
+
+// skippedPrefixes 把输入侧被跳过的条目整理成删除豁免集合。
+// 目录条目以 / 结尾，代表整棵子树在源侧不可见。
+func skippedPrefixes(skipped []string) map[string]bool {
+	if len(skipped) == 0 {
+		return nil
+	}
+	m := make(map[string]bool, len(skipped))
+	for _, s := range skipped {
+		s = strings.TrimSuffix(strings.TrimSpace(s), "/")
+		if s == "" {
+			continue
+		}
+		m[scan.PathKey(s)] = true
+	}
+	return m
+}
+
+// hiddenFromSource 判断输出侧的相对路径是否落在输入侧被跳过的条目之下。
+// 源侧没有可比对象（符号链接、联接点、被排除项），删掉输出侧内容不可恢复，
+// 因此这些路径一律不进入删除清单。
+func hiddenFromSource(key string, skip map[string]bool) bool {
+	for p := key; ; {
+		if skip[p] {
+			return true
+		}
+		i := strings.LastIndexByte(p, '/')
+		if i < 0 {
+			return false
+		}
+		p = p[:i]
+	}
+}
+
+// ensureSourceUnchanged 在按区间读取源文件之前复核它仍与扫描时的元数据一致。
+// 区间是按扫描那一刻的内容算出来的；源文件若在运行期间被改写，读到的字节
+// 就与区间不再对应，写出去的目标会是新旧混杂的内容。
+func ensureSourceUnchanged(path string, scanned scan.Entry) error {
+	st, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("源文件在扫描后已不可访问: %w", err)
+	}
+	if st.Size() != scanned.Size || st.ModTime().UnixNano() != scanned.MtimeNano {
+		return fmt.Errorf("源文件在运行期间被改动，请停止修改后重新执行")
+	}
+	return nil
+}
 
 // CheckRoots 校验两个目录既不重合也不互相包含。任何“输出目录套着输入目录”
 // 的配置都会让镜像删除波及源文件，因此在动手前一律拒绝。
@@ -679,53 +813,21 @@ func ensureDistinct(srcPath, dstPath string) error {
 	return nil
 }
 
-// targetTouched 判断目标文件是否自上次同步后被外部改动：把磁盘上的现状与
-// 目标自己的索引比对——索引记录的是上一次写入后的长度与时间，二者不符即说明
-// 目标被动过，本轮写入会覆盖掉这些改动。不依赖时间戳谁更新，因此保留时间戳、
-// 时间精度截断、回拨 mtime 都绕不过去。
-// 索引缺失或损坏时退回「目标比源端更新」这一保守判断。
-func targetTouched(dstStore *index.Store, rel string, d scan.Entry, srcMtimeNano int64) bool {
-	size, mtime, ok, err := dstStore.Head(rel)
-	if err != nil || !ok {
-		return d.MtimeNano-srcMtimeNano > mtimeSlack
-	}
-	if size != uint64(d.Size) {
-		return true
-	}
-	return mtime != d.MtimeNano
-}
-
-// formatTime 把纳秒时间戳转成摘要里显示的时刻；零值说明该侧没有文件。
-func formatTime(n int64) string {
-	if n == 0 {
-		return "（无文件）"
-	}
-	return time.Unix(0, n).Format("2006-01-02 15:04:05")
-}
-
-// buildPlan 只按文件列表与元数据估算本次同步，不读取文件内容。
+// buildPlan 只按文件列表估算本次同步，不读取文件内容。
 func buildPlan(o Options, srcFiles []scan.Entry, dstMap map[string]scan.Entry, dels []scan.Entry, dstStore *index.Store) Plan {
 	p := Plan{Source: o.Source, Target: o.Target}
+	if _, err := os.Stat(dstStore.Root()); errors.Is(err, os.ErrNotExist) {
+		p.FirstRun = true
+	}
 	for _, f := range srcFiles {
 		d, ok := dstMap[scan.PathKey(f.Rel)]
-		// 目标被外部改过就会在本轮被源端覆盖，这与时间戳谁更新无关：
-		// 保留时间戳的复制工具、跨文件系统精度、回拨 mtime 都能让「目标更新」
-		// 判不出来，因此优先按「目标磁盘状态与它自己的索引不符」判定。
-		if ok && targetTouched(dstStore, f.Rel, d, f.MtimeNano) {
-			p.OverwriteFiles++
-			p.OverwriteBytes += f.Size
-		}
 		switch {
 		case !ok:
 			p.NewFiles++
 			p.NewBytes += f.Size
 			addName(&p.NewNames, f.Rel)
-		case d.Size > f.Size:
-			// 目标端更长：写入后按源长度截断，超出部分从目标丢失
-			p.TruncateFiles++
-			p.TruncateBytes += d.Size - f.Size
-			addName(&p.ChangedNames, f.Rel)
 		case d.Size != f.Size:
+			// 长度不同：写入后按源长度截断或扩写，归入大小变化
 			p.ResizedFiles++
 			p.ResizedBytes += f.Size
 			addName(&p.ChangedNames, f.Rel)
@@ -739,24 +841,6 @@ func buildPlan(o Options, srcFiles []scan.Entry, dstMap map[string]scan.Entry, d
 		addName(&p.DeleteNames, f.Rel)
 	}
 	p.DeleteFiles = len(dels)
-	// 汇总方向判定：正常方向下源端最新修改时间应不早于目标端，容差内视为同时；
-	// 整体反过来多半是方向写反，即使逐文件判定全部安静也要拦下来确认
-	var srcLatest, dstLatest int64
-	for _, f := range srcFiles {
-		if f.MtimeNano > srcLatest {
-			srcLatest = f.MtimeNano
-		}
-	}
-	for _, d := range dstMap {
-		if d.MtimeNano > dstLatest {
-			dstLatest = d.MtimeNano
-		}
-	}
-	p.SrcLatest, p.DstLatest = srcLatest, dstLatest
-	p.ReversedDirs = dstLatest-srcLatest > mtimeSlack
-	if _, err := os.Stat(dstStore.Root()); errors.Is(err, os.ErrNotExist) {
-		p.FirstRun = true
-	}
 	return p
 }
 
@@ -783,7 +867,9 @@ func saveIndex(store *index.Store, rel string, f *index.File, mtime int64) error
 }
 
 // copyRanges 按区间从源文件复制到目标文件，最后截断到源长度并还原修改时间。
-func copyRanges(srcPath, dstPath string, ranges []scan.Range, size int64, mtimeNano int64) error {
+// expect 非空时，在打开目标句柄之后立刻复核其大小与修改时间仍与用于计算区间的
+// 索引一致：句柄已打开，复核与写入之间不再有可被替换的窗口。
+func copyRanges(srcPath, dstPath string, ranges []scan.Range, size int64, mtimeNano int64, expect *index.File) error {
 	sf, err := os.Open(srcPath)
 	if err != nil {
 		return err
@@ -795,6 +881,17 @@ func copyRanges(srcPath, dstPath string, ranges []scan.Range, size int64, mtimeN
 	df, err := os.OpenFile(dstPath, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return err
+	}
+	if expect != nil {
+		st, statErr := df.Stat()
+		if statErr != nil {
+			df.Close()
+			return statErr
+		}
+		if uint64(st.Size()) != expect.Size || st.ModTime().UnixNano() != expect.MtimeNano {
+			df.Close()
+			return fmt.Errorf("目标文件在扫描后被改动，为避免写出新旧混杂的内容已停止，请重新执行")
+		}
 	}
 	buf := make([]byte, copyChunk)
 	for _, r := range ranges {

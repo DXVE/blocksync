@@ -1,17 +1,16 @@
 package mirror
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
-	"blocksync/internal/index"
 	"blocksync/internal/scan"
-	"blocksync/internal/state"
 )
 
 func countFiles(t *testing.T, root string) int {
@@ -218,8 +217,9 @@ func TestConfirmSkippedWhenRoutine(t *testing.T) {
 	}
 }
 
-// 目标端比源端更长时必须进入确认摘要：写入后末尾被截断，这部分目标数据会丢失。
-func TestConfirmWhenTargetWillBeTruncated(t *testing.T) {
+// 镜像语义只看方向:目标端更新、更长或索引缺失都不改变处理方式,
+// 一律以输入为准写出,不产生确认。
+func TestMirrorIgnoresTargetState(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "src")
 	dst := filepath.Join(root, "dst")
@@ -228,41 +228,190 @@ func TestConfirmWhenTargetWillBeTruncated(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write(t, filepath.Join(src, "v.vmdk"), rnd(8<<10, 11))
-	write(t, filepath.Join(dst, "v.vmdk"), rnd(20<<10, 12))
-	// 首次同步先建索引，避免 FirstRun 掩盖截短这一条件
+	want := rnd(16<<10, 81)
+	write(t, filepath.Join(src, "a.bin"), want)
 	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
 		t.Fatal(err)
 	}
-	// 目标被外部追加写大，源不变：此时方向若反了就会丢目标多出的部分
-	write(t, filepath.Join(dst, "v.vmdk"), rnd(24<<10, 13))
 
-	var got Plan
-	_, err := Run(Options{
+	// 目标端更长、内容更新:写入后应截到源长度
+	write(t, filepath.Join(dst, "a.bin"), rnd(64<<10, 82))
+
+	asked := 0
+	if _, err := Run(Options{
 		Source: src, Target: dst, LB: tLB, SB: tSB,
 		Excludes: scan.DefaultExcludes,
-		Confirm: func(p Plan) (bool, error) {
-			got = p
-			return false, nil
+		Confirm:  func(Plan) (bool, error) { asked++; return true, nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if asked != 0 {
+		t.Fatalf("镜像不应因目标状态询问，实际询问 %d 次", asked)
+	}
+	got, err := os.ReadFile(filepath.Join(dst, "a.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("目标应被写成输入内容，实际长度 %d", len(got))
+	}
+}
+
+// 目标的逐文件索引缺失或损坏不影响镜像结果,也不触发确认。
+func TestMirrorIgnoresTargetIndexState(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "dst")
+	for _, d := range []string{src, dst} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := rnd(16<<10, 91)
+	write(t, filepath.Join(src, "a.bin"), want)
+	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
+		t.Fatal(err)
+	}
+	// 目标索引换成损坏内容,目标数据也被改过且更旧
+	if err := os.WriteFile(filepath.Join(dst, ".blocksync", "idx", "a.bin.idx"), []byte("broken"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dst, "a.bin"), rnd(16<<10, 92))
+
+	asked := 0
+	if _, err := Run(Options{
+		Source: src, Target: dst, LB: tLB, SB: tSB,
+		Excludes: scan.DefaultExcludes,
+		Confirm:  func(Plan) (bool, error) { asked++; return true, nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if asked != 0 {
+		t.Fatalf("镜像不应因索引状态询问，实际询问 %d 次", asked)
+	}
+	got, err := os.ReadFile(filepath.Join(dst, "a.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("目标应被写成输入内容")
+	}
+}
+
+// 输入目录没有任何数据文件时，镜像会删光输出侧；默认必须拒绝。
+func TestEmptySourceRefused(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "dst")
+	for _, d := range []string{src, dst} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, filepath.Join(dst, "a.bin"), rnd(64, 1))
+	write(t, filepath.Join(dst, "b.bin"), rnd(64, 2))
+
+	_, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes})
+	if err == nil || !strings.Contains(err.Error(), "没有任何数据文件") {
+		t.Fatalf("空输入目录应被拒绝，实际 %v", err)
+	}
+	if n := countFiles(t, dst); n != 2 {
+		t.Fatalf("被拒绝时目标不应改变，实际剩 %d 个文件", n)
+	}
+
+	// 显式放行后按镜像语义清空
+	if _, err := Run(Options{
+		Source: src, Target: dst, LB: tLB, SB: tSB,
+		Excludes: scan.DefaultExcludes, AllowEmptySource: true, AllowMassDelete: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n := countFiles(t, dst); n != 0 {
+		t.Fatalf("放行后应清空目标，实际剩 %d 个文件", n)
+	}
+}
+
+// 输入侧被跳过的条目（联接点、符号链接）不能牵连输出侧同名子树：
+// 那些内容在源侧没有可比对象，删掉不可恢复。
+func TestSkippedSourceProtectsTargetTree(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "dst")
+	outside := filepath.Join(root, "outside")
+	for _, d := range []string{src, dst, outside, filepath.Join(dst, "link")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, filepath.Join(outside, "x.bin"), []byte("outside"))
+	write(t, filepath.Join(dst, "link", "important.bin"), []byte("TARGET-ONLY"))
+	write(t, filepath.Join(dst, "stale.bin"), []byte("stale"))
+	write(t, filepath.Join(src, "keep.bin"), []byte("k"))
+
+	if err := exec.Command("cmd", "/c", "mklink", "/J", filepath.Join(src, "link"), outside).Run(); err != nil {
+		t.Skip("无法创建联接，跳过:", err)
+	}
+
+	rep, err := Run(Options{
+		Source: src, Target: dst, LB: tLB, SB: tSB,
+		Excludes: scan.DefaultExcludes, AllowMassDelete: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "link", "important.bin")); err != nil {
+		t.Fatalf("被跳过条目的同名子树不应被删除: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "stale.bin")); !os.IsNotExist(err) {
+		t.Fatal("源侧确实不存在的普通文件仍应被删除")
+	}
+	if rep.FilesDeleted != 1 {
+		t.Fatalf("只应删除 stale.bin，实际删除 %d 个", rep.FilesDeleted)
+	}
+}
+
+// 目标文件在扫描之后被外部改短时，区间写入不能继续：否则会写出新旧混杂的内容。
+func TestTargetChangedAfterScanAborts(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "dst")
+	for _, d := range []string{src, dst} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := rnd(256*1024, 501)
+	write(t, filepath.Join(src, "a.bin"), base)
+	// 先建镜像与索引，排除首次同步
+	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
+		t.Fatal(err)
+	}
+	mod := append([]byte(nil), base...)
+	copy(mod[3000:3100], []byte("SRC-CHANGE"))
+	write(t, filepath.Join(src, "a.bin"), mod)
+
+	dstFile := filepath.Join(dst, "a.bin")
+	// 多一个待删除文件，使本轮进入确认阶段；在回调里改短目标，
+	// 此时两侧扫描与区间计算都已完成，写入前的复核才会发现差异。
+	write(t, filepath.Join(dst, "stale.bin"), []byte("stale"))
+	_, err := Run(Options{
+		Source: src, Target: dst, LB: tLB, SB: tSB,
+		Excludes: scan.DefaultExcludes, AllowMassDelete: true,
+		Confirm: func(Plan) (bool, error) {
+			return true, os.Truncate(dstFile, 1024)
 		},
 	})
-	if !errors.Is(err, ErrCancelled) {
-		t.Fatalf("目标更长时应要求确认，实际 %v", err)
+	if err == nil || !strings.Contains(err.Error(), "扫描后被改动") {
+		t.Fatalf("目标在扫描后被改动时必须中止，实际 %v", err)
 	}
-	if got.TruncateFiles != 1 || got.TruncateBytes != int64(24<<10)-int64(8<<10) {
-		t.Fatalf("截短统计不符：files=%d bytes=%d", got.TruncateFiles, got.TruncateBytes)
-	}
-	if s := got.Summary(); !strings.Contains(s, "预计变更 1 个文件：v.vmdk") {
-		t.Fatalf("摘要应把截短计入变更并列出文件名：\n%s", s)
-	}
-	if d := got.Details(); !strings.Contains(d, "末尾共") || !strings.Contains(d, "目标更长=1") {
-		t.Fatalf("明细应写明截短与丢失体积：\n%s", d)
+	if st, statErr := os.Stat(dstFile); statErr != nil || st.Size() != 1024 {
+		t.Fatalf("中止后不应改写目标，实际 %v size=%d", statErr, st.Size())
 	}
 }
 
-// 目标自上次同步后未改动时（时间戳取整误差那一档）不应误报：
-// 判定看目标与它自己索引是否一致，而不是看它比源更晚。
-func TestUntouchedTargetNotReported(t *testing.T) {
+// 源索引与源文件实际内容不符（保时间戳的原地改写）时，区间按旧哈希算出，
+// 写出去的是新旧混杂的内容；写后校验必须对照源文件真实内容才能发现。
+func TestVerifyCatchesStaleSourceIndex(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "src")
 	dst := filepath.Join(root, "dst")
@@ -271,104 +420,82 @@ func TestUntouchedTargetNotReported(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	data := rnd(16<<10, 21)
-	write(t, filepath.Join(src, "a.bin"), data)
-	// 先建索引，排除「首次同步」这项独立的确认条件
+	base := rnd(256*1024, 601)
+	write(t, filepath.Join(src, "a.bin"), base)
 	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
 		t.Fatal(err)
 	}
-	// 只改源端，目标原样未动：不构成覆盖目标外部改动，不应询问
-	future := time.Now().Add(time.Hour)
-	if err := os.Chtimes(filepath.Join(src, "a.bin"), future, future); err != nil {
-		t.Fatal(err)
-	}
-	asked := 0
-	if _, err := Run(Options{
-		Source: src, Target: dst, LB: tLB, SB: tSB,
-		Excludes: scan.DefaultExcludes,
-		Confirm:  func(Plan) (bool, error) { asked++; return true, nil },
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if asked != 0 {
-		t.Fatalf("目标未被外部改动时不应询问，实际 %d 次", asked)
-	}
-}
 
-// 目标被改成等长新内容、mtime 回拨成与源一致时，元数据与目标索引完全吻合，
-// 无法在计划阶段判定「被外部改过」。这里锁定该边界的行为：不误报询问，
-// 也不产生混杂内容——只有在源端也有改动时才会写入，且写后校验能兜住混杂。
-func TestEqualSizeEqualMtimeIsIndistinguishable(t *testing.T) {
-	root := t.TempDir()
-	src := filepath.Join(root, "src")
-	dst := filepath.Join(root, "dst")
-	for _, d := range []string{src, dst} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write(t, filepath.Join(src, "a.bin"), rnd(16<<10, 31))
-	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
-		t.Fatal(err)
-	}
-	// 目标改成新内容，再把 mtime 精确还原成索引里记录的值
-	dstSt, err := os.Stat(filepath.Join(dst, "a.bin"))
+	// 源文件被原地改写但保留大小与修改时间，索引因此看起来仍然新鲜
+	srcFile := filepath.Join(src, "a.bin")
+	st, err := os.Stat(srcFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	write(t, filepath.Join(dst, "a.bin"), rnd(16<<10, 32))
-	if err := os.Chtimes(filepath.Join(dst, "a.bin"), dstSt.ModTime(), dstSt.ModTime()); err != nil {
+	tampered := append([]byte(nil), base...)
+	copy(tampered[10000:10100], []byte("SOURCE-REAL-NEW"))
+	write(t, srcFile, tampered)
+	if err := os.Chtimes(srcFile, st.ModTime(), st.ModTime()); err != nil {
 		t.Fatal(err)
 	}
-	asked := 0
-	// 源端未变：本轮无写入动作，不会丢数据，也就不应打扰
-	if _, err := Run(Options{
-		Source: src, Target: dst, LB: tLB, SB: tSB,
-		Excludes: scan.DefaultExcludes,
-		Confirm:  func(Plan) (bool, error) { asked++; return true, nil },
-	}); err != nil {
-		t.Fatal(err)
+	// 目标侧另造一处差异，迫使本轮进入写入
+	dstFile := filepath.Join(dst, "a.bin")
+	stray := append([]byte(nil), base...)
+	copy(stray[200000:200100], []byte("TARGET-STRAY"))
+	write(t, dstFile, stray)
+
+	// 不校验时无从发现：这是元数据方案的边界，写进文档
+	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
+		t.Fatalf("不校验的常规同步不应报错: %v", err)
 	}
-	if asked != 0 {
-		t.Fatalf("元数据无法区分的场景不应询问，实际 %d 次", asked)
+
+	// 校验必须拦下：目标与索引一致，但与源文件真实内容不一致
+	write(t, dstFile, stray)
+	_, err = Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Verify: true, Excludes: scan.DefaultExcludes})
+	if err == nil || !strings.Contains(err.Error(), "与源文件不一致") {
+		t.Fatalf("写后校验应发现索引过期导致的混杂内容，实际 %v", err)
 	}
 }
 
-// 目标被外部改动且 mtime 比源更旧（保留时间戳的复制工具造成的状态）时同样必须确认。
-func TestOverwriteDetectedWithOlderMtime(t *testing.T) {
+// 源文件在运行期间被改写时，不能继续按旧区间写入。
+func TestSourceChangedMidRunAborts(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "src")
 	dst := filepath.Join(root, "dst")
-	for _, d := range []string{src, dst} {
+	outside := filepath.Join(root, "outside")
+	for _, d := range []string{src, dst, outside} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	write(t, filepath.Join(src, "a.bin"), rnd(16<<10, 41))
+	base := rnd(256*1024, 611)
+	write(t, filepath.Join(src, "a.bin"), base)
 	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
 		t.Fatal(err)
 	}
-	write(t, filepath.Join(dst, "a.bin"), rnd(16<<10, 42))
-	old := time.Now().Add(-48 * time.Hour)
-	if err := os.Chtimes(filepath.Join(dst, "a.bin"), old, old); err != nil {
-		t.Fatal(err)
-	}
-	var got Plan
+	mod := append([]byte(nil), base...)
+	copy(mod[3000:3100], []byte("SRC-CHANGE"))
+	write(t, filepath.Join(src, "a.bin"), mod)
+	write(t, filepath.Join(dst, "stale.bin"), []byte("x"))
+
+	srcFile := filepath.Join(src, "a.bin")
 	_, err := Run(Options{
 		Source: src, Target: dst, LB: tLB, SB: tSB,
-		Excludes: scan.DefaultExcludes,
-		Confirm:  func(p Plan) (bool, error) { got = p; return false, nil },
+		Excludes: scan.DefaultExcludes, AllowMassDelete: true,
+		Confirm: func(Plan) (bool, error) {
+			// 扫描完成后源文件又被写一次
+			later := append([]byte(nil), mod...)
+			copy(later[100000:100100], []byte("LATE-WRITE"))
+			return true, os.WriteFile(srcFile, later, 0o644)
+		},
 	})
-	if !errors.Is(err, ErrCancelled) {
-		t.Fatalf("mtime 更旧但目标被改过时应要求确认，实际 %v", err)
-	}
-	if got.OverwriteFiles != 1 {
-		t.Fatalf("应统计 1 个将被覆盖的文件，实际 %d", got.OverwriteFiles)
+	if err == nil || !strings.Contains(err.Error(), "源文件在运行期间被改动") {
+		t.Fatalf("源文件运行期间被改动时应中止，实际 %v", err)
 	}
 }
 
-// 目标被外部追加写大（mtime 可能更旧）时，截短与覆盖两条都要报出来。
-func TestGrownTargetReportsBoth(t *testing.T) {
+// 删除默认进入输出侧回收站，文件不丢失，且可从回收站找回。
+func TestDeleteMovesToTrash(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "src")
 	dst := filepath.Join(root, "dst")
@@ -377,32 +504,43 @@ func TestGrownTargetReportsBoth(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write(t, filepath.Join(src, "a.bin"), rnd(16<<10, 51))
-	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
+	write(t, filepath.Join(src, "keep.bin"), rnd(100, 1))
+	write(t, filepath.Join(dst, "drop.bin"), []byte("RECOVERABLE"))
+	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes, AllowMassDelete: true}); err != nil {
 		t.Fatal(err)
 	}
-	write(t, filepath.Join(dst, "a.bin"), rnd(64<<10, 52))
-	old := time.Now().Add(-48 * time.Hour)
-	if err := os.Chtimes(filepath.Join(dst, "a.bin"), old, old); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(filepath.Join(dst, "drop.bin")); !os.IsNotExist(err) {
+		t.Fatal("输出侧仍应看不到被删文件")
 	}
-	var got Plan
-	_, err := Run(Options{
-		Source: src, Target: dst, LB: tLB, SB: tSB,
-		Excludes: scan.DefaultExcludes,
-		Confirm:  func(p Plan) (bool, error) { got = p; return false, nil },
+	// 回收站在 .blocksync/trash/<时间戳>/drop.bin
+	var found string
+	err := filepath.Walk(filepath.Join(dst, ".blocksync", "trash"), func(p string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return nil
+		}
+		found = p
+		return nil
 	})
-	if !errors.Is(err, ErrCancelled) {
-		t.Fatalf("目标被改大时应要求确认，实际 %v", err)
+	if err != nil || found == "" {
+		t.Fatalf("回收站里应能找到被删文件，err=%v found=%q", err, found)
 	}
-	if got.TruncateFiles != 1 || got.OverwriteFiles != 1 {
-		t.Fatalf("应同时统计截短与覆盖：truncate=%d overwrite=%d", got.TruncateFiles, got.OverwriteFiles)
+	b, err := os.ReadFile(found)
+	if err != nil || string(b) != "RECOVERABLE" {
+		t.Fatalf("回收站里的内容应完整: err=%v %q", err, b)
+	}
+
+	// 显式 --no-trash 时直接删除
+	write(t, filepath.Join(dst, "drop2.bin"), []byte("gone"))
+	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes, NoTrash: true, AllowMassDelete: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "drop2.bin")); !os.IsNotExist(err) {
+		t.Fatal("NoTrash 时应直接删除")
 	}
 }
 
-// 删除目标该文件的索引后，覆盖判定退回「目标比源端更新」的时间容差比较；
-// 容差内的差异不询问，避免旧索引意外丢失后日常同步被打扰。
-func TestFallbackToleranceIgnoresWithinSlack(t *testing.T) {
+// 回收站不应进入同步范围，也不应因它而反复出现在删除清单里。
+func TestTrashIsExcluded(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "src")
 	dst := filepath.Join(root, "dst")
@@ -411,149 +549,20 @@ func TestFallbackToleranceIgnoresWithinSlack(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write(t, filepath.Join(src, "a.bin"), rnd(16<<10, 61))
-	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
-		t.Fatal(err)
-	}
-	// 只删该文件的索引，保留 .blocksync 目录，FirstRun 不成立，退回路径才会生效
-	// 「.idx」对应 index 包未导出的 indexExt
-	if err := os.Remove(filepath.Join(index.NewStore(state.Dir(dst)).Root(), "a.bin"+".idx")); err != nil {
-		t.Fatal(err)
-	}
-	m := fileModTime(t, filepath.Join(src, "a.bin"))
-	if err := os.Chtimes(filepath.Join(dst, "a.bin"), m.Add(time.Second), m.Add(time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	asked := 0
-	if _, err := Run(Options{
-		Source: src, Target: dst, LB: tLB, SB: tSB,
-		Excludes: scan.DefaultExcludes,
-		Confirm:  func(Plan) (bool, error) { asked++; return true, nil },
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if asked != 0 {
-		t.Fatalf("退回路径下容差内不应询问，实际 %d 次", asked)
-	}
-}
-
-// 退回路径下目标超过容差更新时仍必须询问，避免索引丢失把闸门整个关掉。
-func TestFallbackToleranceBeyondSlackConfirms(t *testing.T) {
-	root := t.TempDir()
-	src := filepath.Join(root, "src")
-	dst := filepath.Join(root, "dst")
-	for _, d := range []string{src, dst} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+	write(t, filepath.Join(src, "keep.bin"), rnd(100, 1))
+	write(t, filepath.Join(dst, "drop.bin"), []byte("x"))
+	for i := 0; i < 2; i++ {
+		if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes, AllowMassDelete: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	write(t, filepath.Join(src, "a.bin"), rnd(16<<10, 62))
-	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(filepath.Join(index.NewStore(state.Dir(dst)).Root(), "a.bin"+".idx")); err != nil {
-		t.Fatal(err)
-	}
-	m := fileModTime(t, filepath.Join(src, "a.bin"))
-	if err := os.Chtimes(filepath.Join(dst, "a.bin"), m.Add(3*time.Second), m.Add(3*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	var got Plan
-	_, err := Run(Options{
-		Source: src, Target: dst, LB: tLB, SB: tSB,
-		Excludes: scan.DefaultExcludes,
-		Confirm:  func(p Plan) (bool, error) { got = p; return false, nil },
-	})
-	if !errors.Is(err, ErrCancelled) {
-		t.Fatalf("退回路径下超容差应要求确认，实际 %v", err)
-	}
-	if got.OverwriteFiles != 1 {
-		t.Fatalf("退回路径应统计 1 个将被覆盖的文件，实际 %d", got.OverwriteFiles)
-	}
-}
-
-// fileModTime 返回文件当前的修改时间。
-func fileModTime(t *testing.T, p string) time.Time {
-	t.Helper()
-	st, err := os.Stat(p)
+	files, err := scan.Walk(dst, scan.DefaultExcludes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return st.ModTime()
-}
-
-// 汇总方向闸门：源端最新修改时间整体早于目标端时必须确认。
-// 构造逐文件判定全部安静的隔离场景：建镜像时源文件时间在未来，
-// 随后源端内容更新但 mtime 回到当前——索引一致、无删除、无截短、无覆盖，
-// 只有目录级汇总能发现输入整体比输出旧。
-func TestReversedDirsAggregateConfirms(t *testing.T) {
-	root := t.TempDir()
-	src := filepath.Join(root, "src")
-	dst := filepath.Join(root, "dst")
-	for _, d := range []string{src, dst} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
+	for _, f := range files {
+		if strings.HasPrefix(f.Rel, ".blocksync/") || f.Rel == ".blocksync" {
+			t.Fatalf("回收站不应出现在同步扫描里: %s", f.Rel)
 		}
-	}
-	write(t, filepath.Join(src, "a.bin"), rnd(16<<10, 71))
-	future := time.Now().Add(time.Hour)
-	if err := os.Chtimes(filepath.Join(src, "a.bin"), future, future); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
-		t.Fatal(err)
-	}
-	// 源端内容更新，mtime 为当前时间，整体上早于目标端的未来时间戳
-	write(t, filepath.Join(src, "a.bin"), rnd(16<<10, 72))
-	var got Plan
-	_, err := Run(Options{
-		Source: src, Target: dst, LB: tLB, SB: tSB,
-		Excludes: scan.DefaultExcludes,
-		Confirm:  func(p Plan) (bool, error) { got = p; return false, nil },
-	})
-	if !errors.Is(err, ErrCancelled) {
-		t.Fatalf("输入整体早于输出时应要求确认，实际 %v", err)
-	}
-	if !got.ReversedDirs {
-		t.Fatalf("应置位 ReversedDirs")
-	}
-	if got.OverwriteFiles != 0 || got.DeleteFiles != 0 || got.TruncateFiles != 0 {
-		t.Fatalf("逐文件判定应全部安静：overwrite=%d delete=%d truncate=%d",
-			got.OverwriteFiles, got.DeleteFiles, got.TruncateFiles)
-	}
-	if !strings.Contains(got.Summary(), "方向可疑") {
-		t.Fatalf("摘要应提示输入目录整体较旧：\n%s", got.Summary())
-	}
-}
-
-// 正常方向（源端更新）不触发汇总闸门，日常增量保持安静。
-func TestReversedDirsSilentWhenSrcNewer(t *testing.T) {
-	root := t.TempDir()
-	src := filepath.Join(root, "src")
-	dst := filepath.Join(root, "dst")
-	for _, d := range []string{src, dst} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write(t, filepath.Join(src, "a.bin"), rnd(16<<10, 73))
-	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
-		t.Fatal(err)
-	}
-	write(t, filepath.Join(src, "a.bin"), rnd(16<<10, 74))
-	asked := 0
-	var got Plan
-	if _, err := Run(Options{
-		Source: src, Target: dst, LB: tLB, SB: tSB,
-		Excludes: scan.DefaultExcludes,
-		Confirm:  func(p Plan) (bool, error) { asked++; got = p; return true, nil },
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if asked != 0 {
-		t.Fatalf("正常方向日常增量不应询问，实际 %d 次", asked)
-	}
-	if got.ReversedDirs {
-		t.Fatalf("源端更新时不应置位 ReversedDirs")
 	}
 }
