@@ -554,7 +554,7 @@ func TestDirectionCheckRejectsProfileChangedOnDisk(t *testing.T) {
 
 // 回归用例：传给引擎的参数必须始终带成对的方向声明；选项与日志参数按开关追加。
 func TestSyncArgsDeclareDirection(t *testing.T) {
-	args := syncArgs(`S:\src`, `C:\dst`, `S:\src`, `C:\dst`, true, true, true, true, true, true, `C:\logs\a.log`, "备份")
+	args := syncArgs(`S:\src`, `C:\dst`, `S:\src`, `C:\dst`, true, true, true, `C:\logs\a.log`, "备份")
 	wantPrefix := []string{"sync", `S:\src`, `C:\dst`, "--expect-src", `S:\src`, "--expect-dst", `C:\dst`}
 	for i, w := range wantPrefix {
 		if i >= len(args) || args[i] != w {
@@ -562,7 +562,7 @@ func TestSyncArgsDeclareDirection(t *testing.T) {
 		}
 	}
 	joined := strings.Join(args, " ")
-	for _, flag := range []string{"--dry-run", "--verify", "--full", "--force", "--allow-mass-delete", "--allow-empty-source", "--log-merged"} {
+	for _, flag := range []string{"--dry-run", "--full", "--allow-mass-delete", "--log-merged"} {
 		if !strings.Contains(joined, flag) {
 			t.Fatalf("缺少 %s：%v", flag, args)
 		}
@@ -570,7 +570,7 @@ func TestSyncArgsDeclareDirection(t *testing.T) {
 	if !strings.Contains(joined, "配置：备份") {
 		t.Fatalf("日志备注应带配置名：%v", args)
 	}
-	plain := strings.Join(syncArgs(`S:\src`, `C:\dst`, `S:\src`, `C:\dst`, false, false, false, false, false, false, "", ""), " ")
+	plain := strings.Join(syncArgs(`S:\src`, `C:\dst`, `S:\src`, `C:\dst`, false, false, false, "", ""), " ")
 	if strings.Contains(plain, "--log-file") {
 		t.Fatalf("无日志路径时不应带 --log-file：%s", plain)
 	}

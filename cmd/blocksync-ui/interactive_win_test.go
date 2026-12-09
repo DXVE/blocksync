@@ -76,7 +76,7 @@ func closeMainWindowForTest(hwnd syscall.Handle) {
 	running = false
 	hEditSrc, hEditDst = 0, 0
 	hBtnSync, hBtnDry, hBtnCancel = 0, 0, 0
-	hChkVerify, hChkFull = 0, 0
+	hChkFull = 0
 	hStatus, hProgress, hLog = 0, 0, 0
 	hBtnCfgMgr, hBtnBrowseSrc, hBtnBrowseDst = 0, 0, 0
 	runtime.UnlockOSThread()

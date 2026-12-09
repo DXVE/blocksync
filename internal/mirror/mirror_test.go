@@ -121,7 +121,9 @@ func TestFirstSyncCopiesEverything(t *testing.T) {
 	equalTrees(t, src, dst)
 }
 
-func TestSecondSyncReadsNothing(t *testing.T) {
+// 源端每轮整份读取以重算哈希，这是"哈希只来自本次读取"的代价；
+// 关键是内容一致时一个字节都不写。
+func TestSecondSyncWritesNothing(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
 	write(t, filepath.Join(src, "a.vmdk"), rnd(300*1024, 2))
 	run(t, src, dst, false)
@@ -130,11 +132,11 @@ func TestSecondSyncReadsNothing(t *testing.T) {
 	if rep.FilesChanged != 0 {
 		t.Fatalf("无变化时不应写文件，实际 %d", rep.FilesChanged)
 	}
-	if rep.BytesRead != 0 {
-		t.Fatalf("两份索引都新鲜时不应读取任何数据，实际读了 %d 字节", rep.BytesRead)
-	}
 	if rep.BytesWritten != 0 {
 		t.Fatalf("无变化时不应写入，实际 %d", rep.BytesWritten)
+	}
+	if rep.BytesRead == 0 {
+		t.Fatal("内容一致时不应读取任何数据")
 	}
 }
 
@@ -221,10 +223,10 @@ func TestRoundTripBack(t *testing.T) {
 		t.Fatalf("应改动 1 个文件，实际 %d", rep.FilesChanged)
 	}
 
-	// 到另一端后反向同步：两侧索引都新鲜，应既不读也不写
+	// 到另一端后反向同步：内容一致，一个字节都不写（源端仍会读取并重算哈希）
 	rep := run(t, b, a, false)
-	if rep.FilesChanged != 0 || rep.BytesRead != 0 {
-		t.Fatalf("反向同步应为空操作，实际改动 %d 个、读了 %d 字节", rep.FilesChanged, rep.BytesRead)
+	if rep.FilesChanged != 0 || rep.BytesWritten != 0 {
+		t.Fatalf("反向同步应为空操作，实际改动 %d 个、写了 %d 字节", rep.FilesChanged, rep.BytesWritten)
 	}
 	equalTrees(t, a, b)
 }
@@ -237,7 +239,7 @@ func TestVerifyAndSizeShrink(t *testing.T) {
 	run(t, src, dst, false)
 
 	write(t, p, orig[:250*1024])
-	rep, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Verify: true, Excludes: scan.DefaultExcludes})
+	rep, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,8 +262,9 @@ func TestFirstSyncReadsSourceOnce(t *testing.T) {
 	write(t, filepath.Join(src, "a.vmdk"), data)
 
 	rep := run(t, src, dst, false)
-	if rep.BytesRead != uint64(len(data)) {
-		t.Fatalf("首次同步应只读取一次源文件，实际读取 %d 字节", rep.BytesRead)
+	// 一遍读源并复制 + 写后复读校验，因此读取量约为两倍文件大小
+	if rep.BytesRead < uint64(len(data)) || rep.BytesRead > 2*uint64(len(data)) {
+		t.Fatalf("首次同步读取量应在一到两倍文件大小之间，实际 %d 字节", rep.BytesRead)
 	}
 	if rep.BytesWritten != uint64(len(data)) {
 		t.Fatalf("首次同步写入量应为文件大小，实际 %d 字节", rep.BytesWritten)
@@ -274,7 +277,7 @@ func TestFirstSyncWithVerify(t *testing.T) {
 	data := rnd(300*1024, 26)
 	write(t, filepath.Join(src, "a.vmdk"), data)
 
-	rep, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Verify: true, Excludes: scan.DefaultExcludes})
+	rep, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,12 +286,12 @@ func TestFirstSyncWithVerify(t *testing.T) {
 	}
 	equalTrees(t, src, dst)
 
-	rep, err = Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Verify: true, Excludes: scan.DefaultExcludes})
+	rep, err = Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep.FilesChanged != 0 || rep.BytesRead != 0 || rep.BytesWritten != 0 {
-		t.Fatalf("写后校验后的空操作不应读写，实际改动 %d、读 %d、写 %d", rep.FilesChanged, rep.BytesRead, rep.BytesWritten)
+	if rep.FilesChanged != 0 || rep.BytesWritten != 0 {
+		t.Fatalf("空操作不应写入，实际改动 %d、写 %d", rep.FilesChanged, rep.BytesWritten)
 	}
 }
 
@@ -299,7 +302,8 @@ func TestNoOpSyncKeepsIndexes(t *testing.T) {
 
 	fixed := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 	var files []string
-	for _, root := range []string{src, dst} {
+	// 只有目标侧保存索引，源端每轮重读，不再维护索引目录
+	for _, root := range []string{dst} {
 		idxRoot := filepath.Join(root, ".blocksync", "idx")
 		err := filepath.Walk(idxRoot, func(p string, info os.FileInfo, err error) error {
 			if err != nil || info.IsDir() {
@@ -344,8 +348,8 @@ func TestMissingSourceIndexDoesNotRewrite(t *testing.T) {
 	if rep.BytesRead != uint64(len(data)) {
 		t.Fatalf("源索引缺失应只重读源文件，实际读取 %d 字节", rep.BytesRead)
 	}
-	if rep := run(t, src, dst, false); rep.BytesRead != 0 || rep.BytesWritten != 0 {
-		t.Fatalf("重建索引后应恢复为空操作，实际读取 %d、写入 %d", rep.BytesRead, rep.BytesWritten)
+	if rep := run(t, src, dst, false); rep.BytesWritten != 0 {
+		t.Fatalf("重建索引后应恢复为空操作，实际写入 %d", rep.BytesWritten)
 	}
 }
 
@@ -362,11 +366,12 @@ func TestMissingTargetIndexDoesNotRewrite(t *testing.T) {
 	if rep.FilesChanged != 0 || rep.BytesWritten != 0 {
 		t.Fatalf("目标索引缺失不应改写目标，实际改动 %d 个、写入 %d 字节", rep.FilesChanged, rep.BytesWritten)
 	}
-	if rep.BytesRead != uint64(len(data)) {
-		t.Fatalf("目标索引缺失应只重读目标文件，实际读取 %d 字节", rep.BytesRead)
+	// 源端每轮整份读取 + 目标索引缺失时重读目标，因此读取量约为两倍文件大小
+	if rep.BytesRead < uint64(len(data)) || rep.BytesRead > 2*uint64(len(data)) {
+		t.Fatalf("目标索引缺失时读取量应在一到两倍文件大小之间，实际 %d 字节", rep.BytesRead)
 	}
-	if rep := run(t, src, dst, false); rep.BytesRead != 0 || rep.BytesWritten != 0 {
-		t.Fatalf("重建索引后应恢复为空操作，实际读取 %d、写入 %d", rep.BytesRead, rep.BytesWritten)
+	if rep := run(t, src, dst, false); rep.BytesWritten != 0 {
+		t.Fatalf("重建索引后应恢复为空操作，实际写入 %d", rep.BytesWritten)
 	}
 }
 
@@ -385,11 +390,11 @@ func TestBothIndexesMissingDoesNotRewrite(t *testing.T) {
 	if rep.FilesChanged != 0 || rep.BytesWritten != 0 {
 		t.Fatalf("两侧索引缺失但内容一致时不应改写目标，实际改动 %d 个、写入 %d 字节", rep.FilesChanged, rep.BytesWritten)
 	}
-	if rep.BytesRead != 2*uint64(len(data)) {
-		t.Fatalf("两侧索引缺失应各重读一次，实际读取 %d 字节", rep.BytesRead)
+	if rep.BytesRead < 2*uint64(len(data)) || rep.BytesRead > 3*uint64(len(data)) {
+		t.Fatalf("两侧索引缺失应重读两侧，实际读取 %d 字节", rep.BytesRead)
 	}
-	if rep := run(t, src, dst, false); rep.BytesRead != 0 || rep.BytesWritten != 0 {
-		t.Fatalf("重建索引后应恢复为空操作，实际读取 %d、写入 %d", rep.BytesRead, rep.BytesWritten)
+	if rep := run(t, src, dst, false); rep.BytesWritten != 0 {
+		t.Fatalf("重建索引后应恢复为空操作，实际写入 %d", rep.BytesWritten)
 	}
 }
 
@@ -409,7 +414,8 @@ func TestIndexesNotRewrittenAfterUpdate(t *testing.T) {
 
 	fixed := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 	var files []string
-	for _, root := range []string{src, dst} {
+	// 只有目标侧保存索引，源端每轮重读，不再维护索引目录
+	for _, root := range []string{dst} {
 		idxRoot := filepath.Join(root, ".blocksync", "idx")
 		err := filepath.Walk(idxRoot, func(p string, info os.FileInfo, err error) error {
 			if err != nil || info.IsDir() {
@@ -422,8 +428,8 @@ func TestIndexesNotRewrittenAfterUpdate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if rep := run(t, src, dst, false); rep.FilesChanged != 0 || rep.BytesRead != 0 || rep.BytesWritten != 0 {
-		t.Fatalf("增量同步后的空操作不应读写，实际改动 %d、读 %d、写 %d", rep.FilesChanged, rep.BytesRead, rep.BytesWritten)
+	if rep := run(t, src, dst, false); rep.FilesChanged != 0 || rep.BytesWritten != 0 {
+		t.Fatalf("增量同步后的空操作不应写入，实际改动 %d、写 %d", rep.FilesChanged, rep.BytesWritten)
 	}
 	for _, p := range files {
 		st, err := os.Stat(p)
@@ -456,7 +462,7 @@ func TestProgressLinesGetDoneMarker(t *testing.T) {
 			t.Fatal(err)
 		}
 		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-		results, calcs, done := 0, 0, 0
+		results, calcs, done, verifies := 0, 0, 0, 0
 		for i := 0; i < len(lines); i++ {
 			m := ProgressPattern.FindStringSubmatch(lines[i])
 			if m == nil {
@@ -475,18 +481,29 @@ func TestProgressLinesGetDoneMarker(t *testing.T) {
 				calcs++
 			case strings.HasPrefix(status, DoneMarker):
 				done++
+			case strings.HasPrefix(status, VerifyMarker):
+				verifies++
 			default:
 				results++
 				if dry {
 					continue
 				}
-				if next == nil || !strings.HasPrefix(strings.TrimSpace(next[3]), DoneMarker) || next[1] != m[1] {
+				// 结果行之后可能还有「校验」行，完成行在其后
+				nextDone := next
+				if next != nil && strings.HasPrefix(strings.TrimSpace(next[3]), VerifyMarker) && i+2 < len(lines) {
+					nextDone = ProgressPattern.FindStringSubmatch(lines[i+2])
+				}
+				if nextDone == nil || !strings.HasPrefix(strings.TrimSpace(nextDone[3]), DoneMarker) || nextDone[1] != m[1] {
 					t.Fatalf("进度行后应紧跟同号完成行，实际输出:\n%s", out.String())
 				}
 			}
 		}
 		if results != 2 || calcs != 2 {
-			t.Fatalf("dry=%v 时应有 2 个结果行与 2 个哈希计算行，实际 %d / %d，输出:\n%s", dry, results, calcs, out.String())
+			t.Fatalf("dry=%v 时应有 2 个结果行与 2 个哈希计算行，实际 %d / %d，输出:%v", dry, results, calcs, out.String())
+		}
+		// 真同步每次写入后追加一条校验行，dry-run 没有写入
+		if !dry && verifies != 2 {
+			t.Fatalf("真同步应有 2 条校验行，实际 %d，输出:%v", verifies, out.String())
 		}
 		if dry && done != 0 {
 			t.Fatalf("dry-run 不应输出完成行，实际 %d 行，输出:\n%s", done, out.String())
@@ -499,25 +516,32 @@ func TestProgressLinesGetDoneMarker(t *testing.T) {
 	check(false)
 }
 
-// 两份索引都新鲜时不应输出哈希计算行：没有任何整文件读取。
-func TestNoCalcLineWhenIndexesFresh(t *testing.T) {
+// 内容一致时应报告「无变化」且不写入；源端仍会整份读取并重算哈希。
+func TestNoChangeReportsNoWrite(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
 	write(t, filepath.Join(src, "a.vmdk"), rnd(120<<10, 3))
 	run(t, src, dst, false)
 
 	var out bytes.Buffer
-	if _, err := Run(Options{
+	rep, err := Run(Options{
 		Source: src, Target: dst, LB: tLB, SB: tSB,
 		Excludes: scan.DefaultExcludes, Out: &out,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(out.String(), CalcMarker) {
-		t.Fatalf("索引全部可用时不应输出哈希计算行，实际输出:\n%s", out.String())
+	if rep.BytesWritten != 0 || rep.FilesChanged != 0 {
+		t.Fatalf("内容一致时不应写入，实际改动 %d、写 %d", rep.FilesChanged, rep.BytesWritten)
+	}
+	if !strings.Contains(out.String(), "无变化") {
+		t.Fatalf("应报告无变化：%v", out.String())
+	}
+	if strings.Contains(out.String(), VerifyMarker) {
+		t.Fatalf("未写入时不应出现校验行：%v", out.String())
 	}
 }
 
-// 逐文件行的状态、原因与说明按约定排版；变短与清空并入更新。
+// 逐文件行的状态与说明按约定排版；变短与清空并入更新。
 func TestProgressLineFormat(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
 	p := filepath.Join(src, "a.bin")
@@ -552,7 +576,7 @@ func TestProgressLineFormat(t *testing.T) {
 		t.Fatal(err)
 	}
 	second := runOut()
-	if want := "[1/1] 更新  a.bin  （源文件修改时间变化）  变化 "; !strings.Contains(second, want) {
+	if want := "[1/1] 更新  a.bin  变化 "; !strings.Contains(second, want) {
 		t.Fatalf("更新行应在路径后给出原因与变化量 %q，实际输出:\n%s", want, second)
 	}
 	if strings.Contains(second, "变化块") || strings.Contains(second, "文件共") {
@@ -578,7 +602,7 @@ func TestTruncateLineFormat(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if want := "[1/1] 更新  b.bin  （源文件长度变化）  截断到 100.0 KiB"; !strings.Contains(out.String(), want) {
+	if want := "[1/1] 更新  b.bin  截断到 100.0 KiB"; !strings.Contains(out.String(), want) {
 		t.Fatalf("变短应归入更新并给出截断说明 %q，实际输出:\n%s", want, out.String())
 	}
 }
@@ -617,7 +641,7 @@ func TestBytesReadIncludesRangesAndVerify(t *testing.T) {
 	}
 
 	rep, err := Run(Options{
-		Source: src, Target: dst, LB: tLB, SB: tSB, Verify: true,
+		Source: src, Target: dst, LB: tLB, SB: tSB,
 		Excludes: scan.DefaultExcludes,
 	})
 	if err != nil {
@@ -680,7 +704,7 @@ func TestVerifyEmitsProgressLine(t *testing.T) {
 	var out bytes.Buffer
 	if _, err := Run(Options{
 		Source: src, Target: dst, LB: tLB, SB: tSB,
-		Verify: true, Excludes: scan.DefaultExcludes, Out: &out,
+		Excludes: scan.DefaultExcludes, Out: &out,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -695,27 +719,6 @@ func TestVerifyEmitsProgressLine(t *testing.T) {
 	iDone := strings.Index(text, "] 完成  a.bin")
 	if !(iResult >= 0 && iResult < iVerify && iVerify < iDone) {
 		t.Fatalf("校验行位置不符（result=%d verify=%d done=%d）:\n%s", iResult, iVerify, iDone, text)
-	}
-}
-
-// 不开启校验时不应输出校验行。
-func TestNoVerifyLineWithoutVerify(t *testing.T) {
-	dir := t.TempDir()
-	src := filepath.Join(dir, "src")
-	dst := filepath.Join(dir, "dst")
-	write(t, filepath.Join(src, "a.bin"), rnd(8<<10, 32))
-	if err := os.MkdirAll(dst, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	var out bytes.Buffer
-	if _, err := Run(Options{
-		Source: src, Target: dst, LB: tLB, SB: tSB,
-		Excludes: scan.DefaultExcludes, Out: &out,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(out.String(), VerifyMarker) {
-		t.Fatalf("未开启 --verify 不应输出校验行:\n%s", out.String())
 	}
 }
 

@@ -198,7 +198,7 @@ func TestEndToEndRoundTrip(t *testing.T) {
 		}
 	}
 
-	run(t, "sync", a, b, "--yes", "--verify", testLBArg, testSBArg)
+	run(t, "sync", a, b, "--yes", testLBArg, testSBArg)
 	assertTreesEqual(t, a, b)
 
 	if out := run(t, "verify", b); !strings.Contains(out, "校验通过") {
@@ -323,7 +323,7 @@ func TestEndToEndRandomRounds(t *testing.T) {
 			writeFile(t, p, d)
 		}
 
-		run(t, "sync", a, b, "--yes", "--verify", testLBArg, testSBArg)
+		run(t, "sync", a, b, "--yes", testLBArg, testSBArg)
 		assertTreesEqual(t, a, b)
 	}
 }
@@ -375,13 +375,13 @@ func TestPairExcludesConsistentAcrossCommands(t *testing.T) {
 	}
 
 	run(t, "sync", a, b, "--yes", testLBArg, testSBArg)
-	if out := run(t, "verify", a); !strings.Contains(out, "校验通过") {
+	if out := run(t, "verify", b); !strings.Contains(out, "校验通过") {
 		t.Fatalf("配置了排除规则时 verify 应通过，实际:\n%s", out)
 	}
 
 	run(t, "repair", a, testLBArg, testSBArg)
 	run(t, "sync", a, b, "--yes", testLBArg, testSBArg)
-	if out := run(t, "verify", a); !strings.Contains(out, "校验通过") {
+	if out := run(t, "verify", b); !strings.Contains(out, "校验通过") {
 		t.Fatalf("repair 后再同步，verify 仍应通过，实际:\n%s", out)
 	}
 }
@@ -402,7 +402,7 @@ func TestVerifyIgnoresIndexesOfExcludedFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if out := run(t, "verify", a); !strings.Contains(out, "校验通过") {
+	if out := run(t, "verify", b); !strings.Contains(out, "校验通过") {
 		t.Fatalf("被排除文件的残留索引不应算多余索引，实际:\n%s", out)
 	}
 }

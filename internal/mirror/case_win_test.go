@@ -3,7 +3,6 @@
 package mirror
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -17,15 +16,19 @@ func TestPlanUsesCaseInsensitivePairing(t *testing.T) {
 	write(t, filepath.Join(src, "Readme.txt"), []byte("new-content"))
 	write(t, filepath.Join(dst, "readme.txt"), []byte("old-content"))
 
-	var got Plan
-	_, err := Run(Options{
-		Source: src, Target: dst, LB: tLB, SB: tSB,
-		Excludes: scan.DefaultExcludes,
-		Confirm:  func(p Plan) (bool, error) { got = p; return false, nil },
-	})
-	if !errors.Is(err, ErrCancelled) {
-		t.Fatalf("应返回取消，实际 %v", err)
+	srcFiles, _, err := scan.WalkStats(src, scan.DefaultExcludes)
+	if err != nil {
+		t.Fatal(err)
 	}
+	dstFiles, err := scan.Walk(dst, scan.DefaultExcludes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstMap := map[string]scan.Entry{}
+	for _, f := range dstFiles {
+		dstMap[scan.PathKey(f.Rel)] = f
+	}
+	got := buildPlan(Options{Source: src, Target: dst}, srcFiles, dstMap, nil)
 	if got.NewFiles != 0 || got.CompareFiles != 1 {
 		t.Fatalf("大小写不同的同名文件应算比对：NewFiles=%d Resized=%d Compare=%d",
 			got.NewFiles, got.ResizedFiles, got.CompareFiles)
@@ -82,7 +85,8 @@ func TestCaseOnlyNameSameContent(t *testing.T) {
 	if len(names) != 1 {
 		t.Fatalf("目标应只保留一个文件，实际 %v", names)
 	}
-	if rep := run(t, src, dst, false); rep.FilesChanged != 0 || rep.BytesRead != 0 {
-		t.Fatalf("重建索引后应恢复为空操作，实际改动 %d、读取 %d", rep.FilesChanged, rep.BytesRead)
+	// 源端每轮都会整份读取并重算哈希，读取量非零；关键是没有改动。
+	if rep := run(t, src, dst, false); rep.FilesChanged != 0 || rep.BytesWritten != 0 {
+		t.Fatalf("重建索引后应恢复为空操作，实际改动 %d、写入 %d", rep.FilesChanged, rep.BytesWritten)
 	}
 }

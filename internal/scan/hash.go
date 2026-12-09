@@ -253,56 +253,6 @@ func ScanDiff(p string, lb, sb int64, old *index.File, workers int) (*Result, er
 	return res, nil
 }
 
-// RangesAgainst 用两份索引算出 a 相对 b 的变更区间，允许两者长度不同：
-// 超出 b 覆盖范围的块视为变更，b 多余的部分由调用方截断。
-func RangesAgainst(a, b *index.File) []Range {
-	if a == nil {
-		return nil
-	}
-	if b == nil || a.LB != b.LB || a.SB != b.SB {
-		return RangesAll(a.Size)
-	}
-	sbSize := int64(a.SB)
-	n := a.NSB()
-	bNSB := b.NSB()
-	var ranges []Range
-	var runStart, runEnd int64 = -1, 0
-	flush := func() {
-		if runStart >= 0 {
-			ranges = append(ranges, Range{Off: uint64(runStart), Len: uint64(runEnd - runStart)})
-			runStart = -1
-		}
-	}
-	for i := int64(0); i < n; i++ {
-		off := i * sbSize
-		ln := sbSize
-		if off+ln > int64(a.Size) {
-			ln = int64(a.Size) - off
-		}
-		if ln <= 0 {
-			break
-		}
-		if i < bNSB && bytes.Equal(a.SBHash(i), b.SBHash(i)) {
-			flush()
-			continue
-		}
-		if runStart < 0 {
-			runStart = off
-		}
-		runEnd = off + ln
-	}
-	flush()
-	return ranges
-}
-
-// RangesAll 返回覆盖整个文件的单个区间。
-func RangesAll(size uint64) []Range {
-	if size == 0 {
-		return nil
-	}
-	return []Range{{Off: 0, Len: size}}
-}
-
 // Compare 用完整索引与已存索引逐块比较，返回不一致的细块数量。
 func Compare(a, b *index.File) (diffSB int64) {
 	if a == nil || b == nil || a.LB != b.LB || a.SB != b.SB || a.Size != b.Size {

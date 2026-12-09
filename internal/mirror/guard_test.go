@@ -10,7 +10,9 @@ import (
 	"strings"
 	"testing"
 
+	"blocksync/internal/index"
 	"blocksync/internal/scan"
+	"blocksync/internal/state"
 )
 
 func countFiles(t *testing.T, root string) int {
@@ -298,8 +300,8 @@ func TestMirrorIgnoresTargetIndexState(t *testing.T) {
 	}
 }
 
-// 输入目录没有任何数据文件时，镜像会删光输出侧；默认必须拒绝。
-func TestEmptySourceRefused(t *testing.T) {
+// 输入目录没有任何数据文件时，镜像会删光输出侧，必须让人确认。
+func TestEmptySourceRequiresConfirm(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "src")
 	dst := filepath.Join(root, "dst")
@@ -308,26 +310,42 @@ func TestEmptySourceRefused(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// 目标侧已有索引目录，FirstRun 不成立，空输入才是本轮唯一的异常信号
+	if err := os.MkdirAll(index.NewStore(state.Dir(dst)).Root(), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	write(t, filepath.Join(dst, "a.bin"), rnd(64, 1))
 	write(t, filepath.Join(dst, "b.bin"), rnd(64, 2))
 
-	_, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes})
-	if err == nil || !strings.Contains(err.Error(), "没有任何数据文件") {
-		t.Fatalf("空输入目录应被拒绝，实际 %v", err)
+	var got Plan
+	_, err := Run(Options{
+		Source: src, Target: dst, LB: tLB, SB: tSB,
+		Excludes: scan.DefaultExcludes, AllowMassDelete: true,
+		Confirm: func(p Plan) (bool, error) { got = p; return false, nil },
+	})
+	if !errors.Is(err, ErrCancelled) {
+		t.Fatalf("空输入应要求确认，实际 %v", err)
+	}
+	if !got.SrcEmpty || !got.NeedsConfirm() {
+		t.Fatalf("应标记输入为空，实际 %+v", got)
+	}
+	if !strings.Contains(got.Summary(), "输入目录没有任何数据文件") {
+		t.Fatalf("摘要应说明会清空输出：%v", got.Summary())
 	}
 	if n := countFiles(t, dst); n != 2 {
-		t.Fatalf("被拒绝时目标不应改变，实际剩 %d 个文件", n)
+		t.Fatalf("取消后目标不应改变，实际剩 %d 个文件", n)
 	}
 
-	// 显式放行后按镜像语义清空
+	// 确认后按镜像语义清空
 	if _, err := Run(Options{
 		Source: src, Target: dst, LB: tLB, SB: tSB,
-		Excludes: scan.DefaultExcludes, AllowEmptySource: true, AllowMassDelete: true,
+		Excludes: scan.DefaultExcludes, AllowMassDelete: true,
+		Confirm: func(Plan) (bool, error) { return true, nil },
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if n := countFiles(t, dst); n != 0 {
-		t.Fatalf("放行后应清空目标，实际剩 %d 个文件", n)
+		t.Fatalf("确认后应清空目标，实际剩 %d 个文件", n)
 	}
 }
 
@@ -409,9 +427,9 @@ func TestTargetChangedAfterScanAborts(t *testing.T) {
 	}
 }
 
-// 源索引与源文件实际内容不符（保时间戳的原地改写）时，区间按旧哈希算出，
-// 写出去的是新旧混杂的内容；写后校验必须对照源文件真实内容才能发现。
-func TestVerifyCatchesStaleSourceIndex(t *testing.T) {
+// 源文件被保时间戳地原地改写时，本轮哈希仍来自本次读取，
+// 写下去的内容与写入后校验都以真实内容为准，不依赖任何历史索引。
+func TestStaleMetadataStillCopiesRealContent(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "src")
 	dst := filepath.Join(root, "dst")
@@ -426,7 +444,7 @@ func TestVerifyCatchesStaleSourceIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 源文件被原地改写但保留大小与修改时间，索引因此看起来仍然新鲜
+	// 源文件原地改写但保留大小与修改时间
 	srcFile := filepath.Join(src, "a.bin")
 	st, err := os.Stat(srcFile)
 	if err != nil {
@@ -444,16 +462,15 @@ func TestVerifyCatchesStaleSourceIndex(t *testing.T) {
 	copy(stray[200000:200100], []byte("TARGET-STRAY"))
 	write(t, dstFile, stray)
 
-	// 不校验时无从发现：这是元数据方案的边界，写进文档
 	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
-		t.Fatalf("不校验的常规同步不应报错: %v", err)
+		t.Fatalf("常规同步不应报错: %v", err)
 	}
-
-	// 校验必须拦下：目标与索引一致，但与源文件真实内容不一致
-	write(t, dstFile, stray)
-	_, err = Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Verify: true, Excludes: scan.DefaultExcludes})
-	if err == nil || !strings.Contains(err.Error(), "与源文件不一致") {
-		t.Fatalf("写后校验应发现索引过期导致的混杂内容，实际 %v", err)
+	got, err := os.ReadFile(dstFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, tampered) {
+		t.Fatal("目标应等于源文件的真实内容")
 	}
 }
 
@@ -529,13 +546,13 @@ func TestDeleteMovesToTrash(t *testing.T) {
 		t.Fatalf("回收站里的内容应完整: err=%v %q", err, b)
 	}
 
-	// 显式 --no-trash 时直接删除
-	write(t, filepath.Join(dst, "drop2.bin"), []byte("gone"))
-	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes, NoTrash: true, AllowMassDelete: true}); err != nil {
+	// 再删一个，同样进回收站
+	write(t, filepath.Join(dst, "drop2.bin"), []byte("gone2"))
+	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes, AllowMassDelete: true}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dst, "drop2.bin")); !os.IsNotExist(err) {
-		t.Fatal("NoTrash 时应直接删除")
+		t.Fatal("第二个文件也应被移走")
 	}
 }
 

@@ -30,8 +30,8 @@ const usageText = `blocksync ` + version.Version + ` —— 大目录/大文件�
   blocksync setup                       交互录入本机两个目录，首次必做
   blocksync setup --show                查看当前配置
 
-  blocksync sync <输入目录> <输出目录> [--dry-run] [--full] [--verify]
-      把输入目录增量镜像到输出目录：只写变化的块，未变化的文件不读取。
+  blocksync sync <输入目录> <输出目录> [--dry-run]
+      把输入目录增量镜像到输出目录：只写发生变化的块。
       反向同步交换两个参数的顺序即可。
 
   blocksync status [<目录>]             查看该目录的索引与状态
@@ -46,26 +46,22 @@ const usageText = `blocksync ` + version.Version + ` —— 大目录/大文件�
 
 通用选项:
   --dry-run     测试比对：只报告要同步的内容与具体文件，不写任何数据文件
-  --verify      写入后复读校验：把写下去的内容读回来重算哈希
-  --full        忽略修改时间，全量比对：强制重读所有文件内容
+  --full        强制重扫输出侧索引，用于修复输出被保时间戳改动后判不出来的差异
   --workers N   哈希线程数，默认等于 CPU 核数
   --lb BYTES    粗块大小，默认 4194304（4 MiB）
   --sb BYTES    细块大小，默认 32768（32 KiB），两端必须一致
-  --force       忽略上次异常退出遗留的目录锁
-  --yes         跳过首次同步与含删除时的人工确认（供脚本调用）
+  --yes         跳过首次同步、含删除、输入为空时的人工确认（供脚本调用）
   --allow-mass-delete  删除数量超过安全上限时仍继续（确认无误再用）
-  --allow-empty-source 输入目录没有数据文件时仍继续（会清空输出目录）
-  --no-trash    删除直接抹掉，不先移入输出目录下的 .blocksync/trash
   --log-file P  把本次的全部输出（含进度与错误）另写一份到文件 P；不给时
                 sync/repair 自动写进本机日志目录
 
 镜像语义: 输出端同名的文件一律以输入为准覆盖，目标更长就按输入长度截短，
-不做“哪边更新”的判断。方向由参数或配置决定。删除的文件默认移入输出
-目录下的 .blocksync/trash/<时间>/，保留 30 天，可手工找回。
+不做“哪边更新”的判断。方向由参数或配置决定。每次写入后立即复读校验。
+删除的文件移入输出目录下的 .blocksync/trash/<时间>/，保留 30 天，可手工找回。
 
 源目录保护: 输入目录与输出目录相同、或互相包含时直接拒绝；每次写入与删除
-都会复核路径，确保不落在输入目录内。首次同步或需要删除文件时，会先列出计划
-并要求确认。
+都会复核路径，确保不落在输入目录内。首次同步、需要删除文件、或输入目录为空
+时，会先列出计划并要求确认。
 `
 
 func main() {
@@ -390,7 +386,6 @@ func cmdRepair(args []string) error {
 	workers := fs.Int("workers", 0, "")
 	lb := fs.Int64("lb", index.DefaultLBSize, "")
 	sb := fs.Int64("sb", index.DefaultSBSize, "")
-	force := fs.Bool("force", false, "")
 	if err := parseFlags(fs, args, "workers", "lb", "sb"); err != nil {
 		return err
 	}
@@ -420,12 +415,6 @@ func cmdRepair(args []string) error {
 			return err
 		}
 	}
-	unlock, err := state.Lock(local, *force)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-
 	store := index.NewStore(state.Dir(local))
 	excludes := loadExcludes(local, "")
 	files, err := scan.Walk(local, excludes)
@@ -490,13 +479,9 @@ func cmdSync(args []string) error {
 	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
 	dry := fs.Bool("dry-run", false, "测试比对：只报告，不写任何文件")
 	full := fs.Bool("full", false, "忽略修改时间，全量比对")
-	verify := fs.Bool("verify", false, "写入后复读校验")
-	force := fs.Bool("force", false, "跳过上次遗留的目录锁")
 	quiet := fs.Bool("quiet", false, "不输出逐文件进度")
 	yes := fs.Bool("yes", false, "跳过首次同步与删除前的确认")
 	allowMassDelete := fs.Bool("allow-mass-delete", false, "允许一次删除超过安全上限的文件数")
-	allowEmpty := fs.Bool("allow-empty-source", false, "输入目录没有数据文件时仍继续（会清空输出目录）")
-	noTrash := fs.Bool("no-trash", false, "删除直接抹掉，不先移入输出侧回收站")
 	workers := fs.Int("workers", 0, "")
 	lb := fs.Int64("lb", index.DefaultLBSize, "")
 	sb := fs.Int64("sb", index.DefaultSBSize, "")
@@ -526,19 +511,6 @@ func cmdSync(args []string) error {
 	}
 	warnLegacyExcludes(src)
 
-	if !*dry {
-		unlockSrc, err := state.Lock(src, *force)
-		if err != nil {
-			return err
-		}
-		defer unlockSrc()
-		unlockDst, err := state.Lock(dst, *force)
-		if err != nil {
-			return err
-		}
-		defer unlockDst()
-	}
-
 	if !*quiet {
 		fmt.Printf("输入：%s\n输出：%s\n", src, dst)
 	}
@@ -560,23 +532,20 @@ func cmdSync(args []string) error {
 	}
 	start := time.Now()
 	rep, err := mirror.Run(mirror.Options{
-		Source:           src,
-		Target:           dst,
-		LB:               *lb,
-		SB:               *sb,
-		Workers:          *workers,
-		Full:             *full,
-		DryRun:           *dry,
-		Verify:           *verify,
-		Excludes:         loadExcludes(src, dst),
-		Out:              progress,
-		AllowMassDelete:  *allowMassDelete,
-		AllowEmptySource: *allowEmpty,
-		NoTrash:          *noTrash,
-		Confirm:          confirm,
-		ExpectSrc:        *expectSrc,
-		ExpectDst:        *expectDst,
-		Protected:        []string{src},
+		Source:          src,
+		Target:          dst,
+		LB:              *lb,
+		SB:              *sb,
+		Workers:         *workers,
+		Full:            *full,
+		DryRun:          *dry,
+		Excludes:        loadExcludes(src, dst),
+		Out:             progress,
+		AllowMassDelete: *allowMassDelete,
+		Confirm:         confirm,
+		ExpectSrc:       *expectSrc,
+		ExpectDst:       *expectDst,
+		Protected:       []string{src},
 	})
 	if err != nil {
 		return err
