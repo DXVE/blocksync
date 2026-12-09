@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"blocksync/internal/index"
 	"blocksync/internal/scan"
+	"blocksync/internal/state"
 )
 
 const (
@@ -329,6 +331,36 @@ func TestNoOpSyncKeepsIndexes(t *testing.T) {
 		if !st.ModTime().Equal(fixed) {
 			t.Fatalf("无变化同步不应重写索引: %s", p)
 		}
+	}
+}
+
+// 输出侧文件被外部改写后索引过期；两侧内容一致、本轮无数据写入时，
+// 重扫结果仍须写回索引，否则 verify 将永远报告内容不符。
+func TestStaleIndexHealedWithoutWrite(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	data := rnd(300*1024, 33)
+	write(t, filepath.Join(src, "a.bin"), data)
+	run(t, src, dst, false)
+
+	// 两侧同步改成同一份新内容，输出侧索引仍停留在旧内容
+	newData := rnd(300*1024, 34)
+	write(t, filepath.Join(src, "a.bin"), newData)
+	write(t, filepath.Join(dst, "a.bin"), newData)
+
+	rep := run(t, src, dst, false)
+	if rep.FilesChanged != 0 || rep.BytesWritten != 0 {
+		t.Fatalf("内容一致时不应写数据，实际改动 %d 个、写入 %d 字节", rep.FilesChanged, rep.BytesWritten)
+	}
+	idx, err := index.NewStore(state.Dir(dst)).Load("a.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := scan.ScanFull(filepath.Join(dst, "a.bin"), tLB, tSB, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !idx.EqualContent(res.New) {
+		t.Fatal("无写入的同步应把重扫结果写回索引")
 	}
 }
 

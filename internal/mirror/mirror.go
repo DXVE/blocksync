@@ -59,6 +59,9 @@ type Options struct {
 	AllowMassDelete bool
 	// Confirm 首次同步或需要删除时征求用户同意；为 nil 表示不询问。
 	Confirm func(Plan) (bool, error)
+	// ConfirmAlways 为真时每次真实写入前都要求确认，不再仅限首次/删除/输入为空。
+	// 命令行始终开启；dry-run 不写盘，不需要确认。
+	ConfirmAlways bool
 
 	// ExpectSrc/ExpectDst 是界面声明的期望方向；非空时要求与本次参数逐字有序一致。
 	// 界面显示的与实际执行的由同一处裁决，界面上写错方向也执行不了。
@@ -248,7 +251,7 @@ func Run(o Options) (*Report, error) {
 		if err := o.checkMassDelete(len(dels), len(srcFiles)); err != nil {
 			return nil, err
 		}
-		if o.Confirm != nil && plan.NeedsConfirm() {
+		if o.Confirm != nil && (o.ConfirmAlways || plan.NeedsConfirm()) {
 			ok, err := o.Confirm(plan)
 			if err != nil {
 				return nil, err
@@ -281,6 +284,14 @@ func Run(o Options) (*Report, error) {
 		absDstFile := filepath.Join(o.Target, filepath.FromSlash(f.Rel))
 
 		dstEntry, dstExists := dstMap[scan.PathKey(f.Rel)]
+		// 已存索引只在这里读一次，用于判断重扫结果是否需要写回（自愈过期索引），
+		// 不参与区间计算。
+		var storedIdx *index.File
+		if dstExists {
+			if idx, err := dstStore.Load(f.Rel); err == nil {
+				storedIdx = idx
+			}
+		}
 
 		// 整文件读取开始前先出一行：大文件要读几分钟，否则界面只有开始提示。
 		// 目标缺失时那一遍读就是复制本身，状态词用「复制」。
@@ -417,8 +428,9 @@ func Run(o Options) (*Report, error) {
 			continue
 		}
 
-		// 只有真正写入才更新索引：索引只服务 verify/repair 的自检，比对已不再依赖它。
-		if needWrite {
+		// 索引只服务 verify/repair 的自检，比对已不再依赖它：真正写入时落盘本轮内容；
+		// 无写入但输出侧索引与磁盘现状不符（被外部改动、缺失或损坏）时借这次重扫自愈。
+		if needWrite || !storedIdx.EqualContent(dstIdx) {
 			dstMtime := f.MtimeNano
 			if st, err := os.Stat(absDstFile); err == nil {
 				dstMtime = st.ModTime().UnixNano()

@@ -453,10 +453,11 @@ func cmdRepair(args []string) error {
 
 // ---------- sync ----------
 
-// askPlan 在实际写入前展示计划并要求确认；非交互输入按取消处理。
-// 屏幕上只有方向与三类计数，数据丢失的原因等明细只进日志文件。
+// askPlan 在实际写入前展示路径与计划并要求确认；非交互输入按取消处理。
+// 两个路径与各自角色每次都摆出来让人核对，数据丢失的原因等明细只进日志文件。
 func askPlan(p mirror.Plan) (bool, error) {
-	fmt.Print("\n" + p.Summary())
+	fmt.Printf("\n输入目录（只读）：%s\n输出目录（镜像覆盖）：%s\n", p.Source, p.Target)
+	fmt.Print(p.Summary())
 	if logDetail != nil {
 		_, _ = io.WriteString(logDetail, p.Details())
 	}
@@ -528,6 +529,8 @@ func cmdSync(args []string) error {
 	if !*yes {
 		confirm = askPlan
 	}
+	// 写入前的路径确认：无论谁启动、无论是否首次或含删除，每次真实写入都确认
+	confirmAlways := !*dry
 	start := time.Now()
 	rep, err := mirror.Run(mirror.Options{
 		Source:          src,
@@ -540,6 +543,7 @@ func cmdSync(args []string) error {
 		Out:             progress,
 		AllowMassDelete: *allowMassDelete,
 		Confirm:         confirm,
+		ConfirmAlways:   confirmAlways,
 		ExpectSrc:       *expectSrc,
 		ExpectDst:       *expectDst,
 		Protected:       []string{src},

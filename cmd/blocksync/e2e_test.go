@@ -68,6 +68,33 @@ func runExpectFail(t *testing.T, args ...string) string {
 	return buf.String()
 }
 
+// runAnswer 以给定应答作为标准输入启动子进程，用于需要人工确认的场景。
+func runAnswer(t *testing.T, answer string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command(bin, args...)
+	cmd.Stdin = strings.NewReader(answer)
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("blocksync %s 失败: %v\n%s", strings.Join(args, " "), err, buf.String())
+	}
+	return buf.String()
+}
+
+func runAnswerExpectFail(t *testing.T, answer string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command(bin, args...)
+	cmd.Stdin = strings.NewReader(answer)
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	if err := cmd.Run(); err == nil {
+		t.Fatalf("blocksync %s 本应失败但成功了\n%s", strings.Join(args, " "), buf.String())
+	}
+	return buf.String()
+}
+
 func rnd(n int, seed int64) []byte {
 	b := make([]byte, n)
 	rand.New(rand.NewSource(seed)).Read(b)
@@ -559,9 +586,9 @@ func TestPlanDetailsOnlyInLogFile(t *testing.T) {
 	}
 }
 
-// 镜像语义：目标端同名文件更新时，仍按输入覆盖，不因时间戳承担确认。
+// 镜像语义：目标端同名文件更新时，仍按输入覆盖，不因时间戳改变处理方式。
 // 目标端有改动、但方向由调用方声明，程序不猜哪边"更新"。
-func TestTargetNewerIsMirroredWithoutConfirm(t *testing.T) {
+func TestTargetNewerIsMirrored(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	_, a, b := setup(t)
 
@@ -575,14 +602,14 @@ func TestTargetNewerIsMirroredWithoutConfirm(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out := run(t, "sync", a, b, testLBArg, testSBArg)
-	if strings.Contains(out, mirror.ConfirmMarker) {
-		t.Fatalf("镜像语义下不应要求确认: %v", out)
+	out := runAnswer(t, "y\n", "sync", a, b, testLBArg, testSBArg)
+	if n := strings.Count(out, mirror.ConfirmMarker); n != 1 {
+		t.Fatalf("应只要求一次写入前确认，实际 %d 次:\n%s", n, out)
 	}
 	assertTreesEqual(t, a, b)
 }
 
-// 目标端更长时按输入长度截短，同样不承担确认。
+// 目标端更长时按输入长度截短，处理方式不变。
 func TestTargetTruncationIsMirrored(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	_, a, b := setup(t)
@@ -597,9 +624,9 @@ func TestTargetTruncationIsMirrored(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out := run(t, "sync", a, b, testLBArg, testSBArg)
-	if strings.Contains(out, mirror.ConfirmMarker) {
-		t.Fatalf("镜像语义下不应要求确认: %v", out)
+	out := runAnswer(t, "y\n", "sync", a, b, testLBArg, testSBArg)
+	if n := strings.Count(out, mirror.ConfirmMarker); n != 1 {
+		t.Fatalf("应只要求一次写入前确认，实际 %d 次:\n%s", n, out)
 	}
 	assertTreesEqual(t, a, b)
 }
@@ -621,14 +648,14 @@ func TestCorruptTargetIndexStillMirrors(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out := run(t, "sync", a, b, testLBArg, testSBArg)
-	if strings.Contains(out, mirror.ConfirmMarker) {
-		t.Fatalf("镜像语义下不应要求确认: %v", out)
+	out := runAnswer(t, "y\n", "sync", a, b, testLBArg, testSBArg)
+	if n := strings.Count(out, mirror.ConfirmMarker); n != 1 {
+		t.Fatalf("应只要求一次写入前确认，实际 %d 次:\n%s", n, out)
 	}
 	assertTreesEqual(t, a, b)
 }
 
-func TestPingPongStaysSilent(t *testing.T) {
+func TestPingPongSingleConfirm(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	_, a, b := setup(t)
 
@@ -640,16 +667,77 @@ func TestPingPongStaysSilent(t *testing.T) {
 	for round := 0; round < 3; round++ {
 		// 在 a 侧改，a -> b
 		writeFile(t, filepath.Join(a, "f0.bin"), rnd(20000, int64(200+round)))
-		out := run(t, "sync", a, b, testLBArg, testSBArg)
-		if strings.Contains(out, mirror.ConfirmMarker) {
-			t.Fatalf("第 %d 轮 a->b 不应要求确认:\n%s", round, out)
+		out := runAnswer(t, "y\n", "sync", a, b, testLBArg, testSBArg)
+		if n := strings.Count(out, mirror.ConfirmMarker); n != 1 {
+			t.Fatalf("第 %d 轮 a->b 应只要求一次确认，实际 %d 次:\n%s", round, n, out)
 		}
 		// 在 b 侧改，b -> a
 		writeFile(t, filepath.Join(b, "f1.bin"), rnd(20000, int64(300+round)))
-		out = run(t, "sync", b, a, testLBArg, testSBArg)
-		if strings.Contains(out, mirror.ConfirmMarker) {
-			t.Fatalf("第 %d 轮 b->a 不应要求确认:\n%s", round, out)
+		out = runAnswer(t, "y\n", "sync", b, a, testLBArg, testSBArg)
+		if n := strings.Count(out, mirror.ConfirmMarker); n != 1 {
+			t.Fatalf("第 %d 轮 b->a 应只要求一次确认，实际 %d 次:\n%s", round, n, out)
 		}
+	}
+	assertTreesEqual(t, a, b)
+}
+
+// 日常同步写入前也必须经人工确认：无应答或应答 n 都不写盘，应答 y 才继续。
+func TestPathConfirmAlwaysAsked(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	_, a, b := setup(t)
+
+	oldData := rnd(120*1024, 81)
+	writeFile(t, filepath.Join(a, "disk.vmdk"), oldData)
+	run(t, "sync", a, b, "--yes", testLBArg, testSBArg)
+	writeFile(t, filepath.Join(a, "disk.vmdk"), rnd(120*1024, 82))
+
+	out := runAnswerExpectFail(t, "", "sync", a, b, testLBArg, testSBArg)
+	if !strings.Contains(out, mirror.ConfirmMarker) || !strings.Contains(out, "未获得确认") {
+		t.Fatalf("无交互输入时应停在确认处:\n%s", out)
+	}
+	got, err := os.ReadFile(filepath.Join(b, "disk.vmdk"))
+	if err != nil || !bytes.Equal(got, oldData) {
+		t.Fatalf("未确认时不应改写目标: err=%v", err)
+	}
+
+	out = runAnswerExpectFail(t, "n\n", "sync", a, b, testLBArg, testSBArg)
+	if !strings.Contains(out, "已取消") {
+		t.Fatalf("应答 n 应取消且未写入:\n%s", out)
+	}
+	got, err = os.ReadFile(filepath.Join(b, "disk.vmdk"))
+	if err != nil || !bytes.Equal(got, oldData) {
+		t.Fatalf("取消后不应改写目标: err=%v", err)
+	}
+
+	out = runAnswer(t, "y\n", "sync", a, b, testLBArg, testSBArg)
+	if n := strings.Count(out, mirror.ConfirmMarker); n != 1 {
+		t.Fatalf("应只要求一次写入前确认，实际 %d 次:\n%s", n, out)
+	}
+	assertTreesEqual(t, a, b)
+}
+
+// dry-run 不写盘不确认；带方向声明的真实写入同样每次确认。
+func TestPathConfirmSkippedOnlyForDryRun(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	_, a, b := setup(t)
+
+	writeFile(t, filepath.Join(a, "a.bin"), rnd(4096, 91))
+	run(t, "sync", a, b, "--yes", testLBArg, testSBArg)
+	writeFile(t, filepath.Join(a, "a.bin"), rnd(4096, 92))
+
+	out := run(t, "sync", a, b, "--dry-run", testLBArg, testSBArg)
+	if strings.Contains(out, mirror.ConfirmMarker) {
+		t.Fatalf("dry-run 不应要求确认:\n%s", out)
+	}
+	out = runAnswerExpectFail(t, "", "sync", a, b, testLBArg, testSBArg,
+		"--expect-src", a, "--expect-dst", b)
+	if !strings.Contains(out, mirror.ConfirmMarker) {
+		t.Fatalf("带方向声明的真实写入也应要求确认:\n%s", out)
+	}
+	out = runAnswer(t, "y\n", "sync", a, b, testLBArg, testSBArg,
+		"--expect-src", a, "--expect-dst", b)
+	if n := strings.Count(out, mirror.ConfirmMarker); n != 1 {
+		t.Fatalf("应只要求一次写入前确认，实际 %d 次:\n%s", n, out)
 	}
 	assertTreesEqual(t, a, b)
 }
