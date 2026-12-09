@@ -11,8 +11,12 @@ param(
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch { }
 
-$exe = Join-Path $PSScriptRoot 'dist\BlockSync-CLI.exe'
-if (-not (Test-Path $exe)) { throw "找不到 $exe" }
+# build.cmd 产物带版本号，发版流水线里是不带版本号的：取 dist 下最新的 CLI
+$dist = Join-Path $PSScriptRoot 'dist'
+$cli = Get-ChildItem -LiteralPath $dist -Filter 'BlockSync-CLI*.exe' -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if (-not $cli) { throw "找不到 $dist\BlockSync-CLI*.exe，先运行 build.cmd" }
+$exe = $cli.FullName
 
 if (Test-Path $Root) {
     if ($Root -notlike '*blocksync-rehearsal*') { throw "拒绝清理非演练目录: $Root" }

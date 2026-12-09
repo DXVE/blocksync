@@ -10,7 +10,7 @@ build.cmd
 ```
 
 - `go test ./...` 需在 Windows 上运行：GUI 使用 Win32 调用，端到端用例以子进程执行 CLI。
-- `build.cmd` 产出 `dist\BlockSync-CLI.exe` 与内嵌 CLI 的 `dist\BlockSync-GUI.exe`；手工编译 GUI 时须带 `-tags embedcli`，否则内嵌资源走空实现。
+- `build.cmd` 产出带版本号的 `dist\BlockSync-CLI-<版本>.exe` 与内嵌 CLI 的 `dist\BlockSync-GUI-<版本>.exe`；手工编译 GUI 时须带 `-tags embedcli`，否则内嵌资源走空实现。
 - `go vet ./...` 目前会在 `cmd/blocksync-ui` 报 `unsafe.Pointer` 告警，暂不作为合并门槛。
 
 ## 改哪里
