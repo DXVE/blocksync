@@ -46,7 +46,6 @@ const usageText = `blocksync ` + version.Version + ` —— 大目录/大文件�
 
 通用选项:
   --dry-run     测试比对：只报告要同步的内容与具体文件，不写任何数据文件
-  --full        强制重扫输出侧索引，用于修复输出被保时间戳改动后判不出来的差异
   --workers N   哈希线程数，默认等于 CPU 核数
   --lb BYTES    粗块大小，默认 4194304（4 MiB）
   --sb BYTES    细块大小，默认 32768（32 KiB），两端必须一致
@@ -478,7 +477,6 @@ func askPlan(p mirror.Plan) (bool, error) {
 func cmdSync(args []string) error {
 	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
 	dry := fs.Bool("dry-run", false, "测试比对：只报告，不写任何文件")
-	full := fs.Bool("full", false, "忽略修改时间，全量比对")
 	quiet := fs.Bool("quiet", false, "不输出逐文件进度")
 	yes := fs.Bool("yes", false, "跳过首次同步与删除前的确认")
 	allowMassDelete := fs.Bool("allow-mass-delete", false, "允许一次删除超过安全上限的文件数")
@@ -537,7 +535,6 @@ func cmdSync(args []string) error {
 		LB:              *lb,
 		SB:              *sb,
 		Workers:         *workers,
-		Full:            *full,
 		DryRun:          *dry,
 		Excludes:        loadExcludes(src, dst),
 		Out:             progress,
@@ -803,5 +800,5 @@ func verifyDir(local string, workers int, quiet bool) error {
 		fmt.Printf("校验通过：%d 个文件与索引一致\n", len(files))
 		return nil
 	}
-	return fmt.Errorf("发现 %d 处不一致：该目录若是同步输出侧，请从输入侧重新同步（可用 --full）修复；确认磁盘内容才是最新时，再执行 blocksync repair 重建索引", bad)
+	return fmt.Errorf("发现 %d 处不一致：该目录若是同步输出侧，请从输入侧重新同步修复；确认磁盘内容才是最新时，再执行 blocksync repair 重建索引", bad)
 }

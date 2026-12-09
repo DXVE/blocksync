@@ -280,7 +280,6 @@ const (
 	idEditDst  = 1002
 	idBSrc     = 1003
 	idBDst     = 1004
-	idChkFull  = 1006
 	idSync     = 1007
 	idDry      = 1008
 	idCancel   = 1009
@@ -325,7 +324,6 @@ var (
 
 	hEditSrc, hEditDst            syscall.Handle
 	hBtnBrowseSrc, hBtnBrowseDst  syscall.Handle
-	hChkFull                      syscall.Handle
 	hBtnSync, hBtnDry, hBtnCancel syscall.Handle
 	hBtnCfgMgr                    syscall.Handle
 	hStatus, hProgress, hLog      syscall.Handle
@@ -353,8 +351,8 @@ var (
 	logPath      string // 本次界面会话的日志文件路径；由 CLI 子进程写入
 	logPathShown bool   // 日志文件路径是否已在界面上提示过
 
-	lastSrc, lastDst            string
-	lastDry, lastFull, lastMass bool
+	lastSrc, lastDst  string
+	lastDry, lastMass bool
 
 	hCfgDlg, hCfgList                  syscall.Handle
 	hCfgName, hCfgSrc, hCfgDst, hCfgEx syscall.Handle
@@ -1002,7 +1000,7 @@ func flushPendingLog() {
 
 // ---------- 执行 ----------
 
-func startRun(dry, full, allowMass bool) {
+func startRun(dry, allowMass bool) {
 	src := strings.TrimSpace(getText(hEditSrc))
 	dst := strings.TrimSpace(getText(hEditDst))
 	if src == "" || dst == "" {
@@ -1042,9 +1040,9 @@ func startRun(dry, full, allowMass bool) {
 		return
 	}
 
-	args := syncArgs(src, dst, expectSrc, expectDst, dry, full, allowMass, logPath, curProfile)
+	args := syncArgs(src, dst, expectSrc, expectDst, dry, allowMass, logPath, curProfile)
 	lastSrc, lastDst = src, dst
-	lastDry, lastFull, lastMass = dry, full, allowMass
+	lastDry, lastMass = dry, allowMass
 
 	mu.Lock()
 	progCur, progTotal, progKnown = 0, 0, false
@@ -1242,7 +1240,6 @@ func setRunningUI(on bool) {
 	enable(hBtnCancel, on)
 	enable(hEditSrc, !on)
 	enable(hEditDst, !on)
-	enable(hChkFull, !on)
 }
 
 // buildMenu 创建菜单栏：目录操作收进菜单，配置入口留在主界面的「配置管理…」按钮。
@@ -1292,13 +1289,10 @@ func directionCard(profile, src, dst string, dry bool) string {
 }
 
 // syncArgs 组装一次运行的命令行参数。方向声明始终成对传入，引擎据此拒绝被改写的方向。
-func syncArgs(src, dst, expectSrc, expectDst string, dry, full, allowMass bool, logPath, profile string) []string {
+func syncArgs(src, dst, expectSrc, expectDst string, dry, allowMass bool, logPath, profile string) []string {
 	args := []string{"sync", src, dst, "--expect-src", expectSrc, "--expect-dst", expectDst}
 	if dry {
 		args = append(args, "--dry-run")
-	}
-	if full {
-		args = append(args, "--full")
 	}
 	if allowMass {
 		args = append(args, "--allow-mass-delete")
@@ -1976,7 +1970,7 @@ func flushUI() {
 				}
 				body += "请先确认输入、输出目录没有填反。确认后将继续执行删除。\r\n\r\n确认继续吗？"
 				if msgBox(body, mbYesNo|mbIconWarning|mbDefButton2) == idYes {
-					startRun(lastDry, lastFull, true)
+					startRun(lastDry, true)
 					return
 				}
 			}
@@ -2011,8 +2005,6 @@ func onCreate() {
 	label("输出目录", 16, 52, 74)
 	hEditDst = create("EDIT", "", wsChild|wsVisible|wsTabStop|wsBorder|esAutohscroll, 96, 50, 616, 26, idEditDst)
 	hBtnBrowseDst = create("BUTTON", "浏览…", wsChild|wsVisible|wsTabStop|bsPushbutton, 720, 50, 56, 26, idBDst)
-
-	hChkFull = create("BUTTON", "强制重扫输出侧索引", wsChild|wsVisible|wsTabStop|bsAutoCheckbox, 96, 86, 180, 22, idChkFull)
 
 	hBtnDry = create("BUTTON", "测试比对（只读）", wsChild|wsVisible|wsTabStop|bsPushbutton, 96, 116, 140, 30, idDry)
 	hBtnSync = create("BUTTON", "开始同步", wsChild|wsVisible|wsTabStop|bsPushbutton, 246, 116, 140, 30, idSync)
@@ -2086,9 +2078,7 @@ func wndProc(hwnd syscall.Handle, m uint32, wParam, lParam uintptr) uintptr {
 			if running {
 				return 0
 			}
-			f, _, _ := pSendMessageW.Call(uintptr(hChkFull), bmGetCheck, 0, 0)
-			full := f != 0
-			startRun(wParam&0xFFFF == idDry, full, false)
+			startRun(wParam&0xFFFF == idDry, false)
 		case idCancel:
 			if running && proc != nil && proc.Process != nil {
 				if msgBox("正在同步，确定要中止吗？\r\n\r\n已写入的部分不会回滚，重新运行会接着补齐。",

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"blocksync/internal/index"
 	"blocksync/internal/scan"
@@ -389,36 +390,22 @@ func TestSkippedSourceProtectsTargetTree(t *testing.T) {
 }
 
 // 目标文件在扫描之后被外部改短时，区间写入不能继续：否则会写出新旧混杂的内容。
+// 目标在重扫之后、写入之前被改动时，句柄打开后的复核必须中止：
+// 区间沿用重扫结果，改写后的目标若被沿用会写出混杂内容。
 func TestTargetChangedAfterScanAborts(t *testing.T) {
 	root := t.TempDir()
-	src := filepath.Join(root, "src")
-	dst := filepath.Join(root, "dst")
-	for _, d := range []string{src, dst} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	base := rnd(256*1024, 501)
-	write(t, filepath.Join(src, "a.bin"), base)
-	// 先建镜像与索引，排除首次同步
-	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
+	srcFile := filepath.Join(root, "src.bin")
+	dstFile := filepath.Join(root, "dst.bin")
+	data := rnd(256*1024, 501)
+	write(t, srcFile, data)
+	write(t, dstFile, data)
+
+	// expect 代表重扫目标那一刻的快照；快照之后目标被外部改短
+	expect := index.New(uint32(tLB), uint32(tSB), uint64(len(data)), 12345)
+	if err := os.Truncate(dstFile, 1024); err != nil {
 		t.Fatal(err)
 	}
-	mod := append([]byte(nil), base...)
-	copy(mod[3000:3100], []byte("SRC-CHANGE"))
-	write(t, filepath.Join(src, "a.bin"), mod)
-
-	dstFile := filepath.Join(dst, "a.bin")
-	// 多一个待删除文件，使本轮进入确认阶段；在回调里改短目标，
-	// 此时两侧扫描与区间计算都已完成，写入前的复核才会发现差异。
-	write(t, filepath.Join(dst, "stale.bin"), []byte("stale"))
-	_, err := Run(Options{
-		Source: src, Target: dst, LB: tLB, SB: tSB,
-		Excludes: scan.DefaultExcludes, AllowMassDelete: true,
-		Confirm: func(Plan) (bool, error) {
-			return true, os.Truncate(dstFile, 1024)
-		},
-	})
+	err := copyRanges(srcFile, dstFile, nil, int64(len(data)), 0, expect)
 	if err == nil || !strings.Contains(err.Error(), "扫描后被改动") {
 		t.Fatalf("目标在扫描后被改动时必须中止，实际 %v", err)
 	}
@@ -500,10 +487,15 @@ func TestSourceChangedMidRunAborts(t *testing.T) {
 		Source: src, Target: dst, LB: tLB, SB: tSB,
 		Excludes: scan.DefaultExcludes, AllowMassDelete: true,
 		Confirm: func(Plan) (bool, error) {
-			// 扫描完成后源文件又被写一次
+			// 扫描完成后源文件又被写一次；显式改成过去的 mtime，
+			// 避免与扫描时刻落入同一时钟刻度导致复核漏判
 			later := append([]byte(nil), mod...)
 			copy(later[100000:100100], []byte("LATE-WRITE"))
-			return true, os.WriteFile(srcFile, later, 0o644)
+			if err := os.WriteFile(srcFile, later, 0o644); err != nil {
+				return false, err
+			}
+			past := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+			return true, os.Chtimes(srcFile, past, past)
 		},
 	})
 	if err == nil || !strings.Contains(err.Error(), "源文件在运行期间被改动") {

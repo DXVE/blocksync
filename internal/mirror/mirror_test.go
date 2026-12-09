@@ -332,27 +332,6 @@ func TestNoOpSyncKeepsIndexes(t *testing.T) {
 	}
 }
 
-func TestMissingSourceIndexDoesNotRewrite(t *testing.T) {
-	src, dst := t.TempDir(), t.TempDir()
-	data := rnd(300*1024, 23)
-	write(t, filepath.Join(src, "a.vmdk"), data)
-	run(t, src, dst, false)
-
-	if err := os.RemoveAll(filepath.Join(src, ".blocksync", "idx")); err != nil {
-		t.Fatal(err)
-	}
-	rep := run(t, src, dst, false)
-	if rep.FilesChanged != 0 || rep.BytesWritten != 0 {
-		t.Fatalf("源索引缺失不应改写目标，实际改动 %d 个、写入 %d 字节", rep.FilesChanged, rep.BytesWritten)
-	}
-	if rep.BytesRead != uint64(len(data)) {
-		t.Fatalf("源索引缺失应只重读源文件，实际读取 %d 字节", rep.BytesRead)
-	}
-	if rep := run(t, src, dst, false); rep.BytesWritten != 0 {
-		t.Fatalf("重建索引后应恢复为空操作，实际写入 %d", rep.BytesWritten)
-	}
-}
-
 func TestMissingTargetIndexDoesNotRewrite(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
 	data := rnd(300*1024, 24)
@@ -366,35 +345,12 @@ func TestMissingTargetIndexDoesNotRewrite(t *testing.T) {
 	if rep.FilesChanged != 0 || rep.BytesWritten != 0 {
 		t.Fatalf("目标索引缺失不应改写目标，实际改动 %d 个、写入 %d 字节", rep.FilesChanged, rep.BytesWritten)
 	}
-	// 源端每轮整份读取 + 目标索引缺失时重读目标，因此读取量约为两倍文件大小
-	if rep.BytesRead < uint64(len(data)) || rep.BytesRead > 2*uint64(len(data)) {
-		t.Fatalf("目标索引缺失时读取量应在一到两倍文件大小之间，实际 %d 字节", rep.BytesRead)
+	// 两侧每轮整份读取，索引缺失不影响读取量
+	if rep.BytesRead != 2*uint64(len(data)) {
+		t.Fatalf("两侧每轮整份读取应各读一遍，实际 %d 字节", rep.BytesRead)
 	}
 	if rep := run(t, src, dst, false); rep.BytesWritten != 0 {
-		t.Fatalf("重建索引后应恢复为空操作，实际写入 %d", rep.BytesWritten)
-	}
-}
-
-func TestBothIndexesMissingDoesNotRewrite(t *testing.T) {
-	src, dst := t.TempDir(), t.TempDir()
-	data := rnd(300*1024, 27)
-	write(t, filepath.Join(src, "a.vmdk"), data)
-	run(t, src, dst, false)
-
-	for _, root := range []string{src, dst} {
-		if err := os.RemoveAll(filepath.Join(root, ".blocksync", "idx")); err != nil {
-			t.Fatal(err)
-		}
-	}
-	rep := run(t, src, dst, false)
-	if rep.FilesChanged != 0 || rep.BytesWritten != 0 {
-		t.Fatalf("两侧索引缺失但内容一致时不应改写目标，实际改动 %d 个、写入 %d 字节", rep.FilesChanged, rep.BytesWritten)
-	}
-	if rep.BytesRead < 2*uint64(len(data)) || rep.BytesRead > 3*uint64(len(data)) {
-		t.Fatalf("两侧索引缺失应重读两侧，实际读取 %d 字节", rep.BytesRead)
-	}
-	if rep := run(t, src, dst, false); rep.BytesWritten != 0 {
-		t.Fatalf("重建索引后应恢复为空操作，实际写入 %d", rep.BytesWritten)
+		t.Fatalf("索引缺失且无变化时也不应写入，实际写入 %d", rep.BytesWritten)
 	}
 }
 
@@ -722,9 +678,9 @@ func TestVerifyEmitsProgressLine(t *testing.T) {
 	}
 }
 
-// 目标内容在大小与 mtime 不变的情况下被改写时，普通同步按元数据判定为新鲜、不会发现；
-// --full 必须重扫目标，把差异写回。
-func TestFullRescansTargetDrift(t *testing.T) {
+// 目标内容在大小与 mtime 不变的情况下被改写时，同步每轮重扫目标，
+// 仍必须发现差异并写回。
+func TestRescansTargetDrift(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
 	data := rnd(200<<10, 91)
 	write(t, filepath.Join(src, "a.bin"), data)
@@ -747,19 +703,11 @@ func TestFullRescansTargetDrift(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 普通同步不动目标：这是文档写明的元数据边界
+	// 重扫目标必须发现保时间戳改写并修复
 	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := os.ReadFile(dstFile); err != nil || bytes.Equal(got, data) {
-		t.Fatalf("前置条件不成立：普通同步不应修复目标: err=%v", err)
-	}
-
-	// --full 两侧索引都按失效处理：必须重扫目标并修复
-	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Full: true, Excludes: scan.DefaultExcludes}); err != nil {
-		t.Fatal(err)
-	}
 	if got, err := os.ReadFile(dstFile); err != nil || !bytes.Equal(got, data) {
-		t.Fatalf("--full 应重扫目标并修复漂移: err=%v", err)
+		t.Fatalf("应重扫目标并修复漂移: err=%v", err)
 	}
 }

@@ -1,4 +1,5 @@
-// 目录到目录的增量镜像：两侧各存一份块索引，只在必要时读源文件，只写变化的区间。
+// 目录到目录的增量镜像：两侧每轮整份读取、当场重算哈希，只写变化的区间；
+// 输出侧索引只服务 verify/repair 自检，不参与比对。
 package mirror
 
 import (
@@ -50,7 +51,6 @@ type Options struct {
 	Target   string
 	LB, SB   int64
 	Workers  int
-	Full     bool
 	DryRun   bool
 	Excludes []string
 	Out      io.Writer
@@ -280,22 +280,12 @@ func Run(o Options) (*Report, error) {
 		absSrcFile := filepath.Join(o.Source, filepath.FromSlash(f.Rel))
 		absDstFile := filepath.Join(o.Target, filepath.FromSlash(f.Rel))
 
-		var dstIdx *index.File
-		if idx, err := dstStore.Load(f.Rel); err == nil {
-			dstIdx = idx
-		}
 		dstEntry, dstExists := dstMap[scan.PathKey(f.Rel)]
-
-		// 目标索引只在它与目标磁盘现状一致时可用，否则先重扫目标，避免按过期哈希算区间。
-		dstFresh := !o.Full && dstExists && dstIdx != nil &&
-			dstIdx.Size == uint64(dstEntry.Size) &&
-			dstIdx.MtimeNano == dstEntry.MtimeNano &&
-			dstIdx.LB == uint32(o.LB) && dstIdx.SB == uint32(o.SB)
 
 		// 整文件读取开始前先出一行：大文件要读几分钟，否则界面只有开始提示。
 		// 目标缺失时那一遍读就是复制本身，状态词用「复制」。
 		readSize := f.Size
-		if dstExists && !dstFresh && dstEntry.Size > readSize {
+		if dstExists && dstEntry.Size > readSize {
 			readSize = dstEntry.Size
 		}
 		if readSize > 0 {
@@ -306,16 +296,15 @@ func Run(o Options) (*Report, error) {
 			fmt.Fprintf(out, "[%d/%d] %s  %s  %s\n", i+1, total, marker, f.Rel, scan.FormatSize(uint64(readSize)))
 		}
 
-		if dstExists && !dstFresh {
+		// 目标侧每轮当场重扫：比对依据永远是两侧磁盘上的真实字节，不信任任何历史索引。
+		var dstIdx *index.File
+		if dstExists {
 			dres, err := scan.ScanFull(absDstFile, o.LB, o.SB, w)
 			if err != nil {
 				return nil, fmt.Errorf("读取目标文件 %s 失败: %w", f.Rel, err)
 			}
 			dstIdx = dres.New
 			rep.BytesRead += dres.ScannedBytes
-		}
-		if !dstExists {
-			dstIdx = nil
 		}
 
 		copied := false
@@ -428,7 +417,8 @@ func Run(o Options) (*Report, error) {
 			continue
 		}
 
-		if needWrite || (dstExists && !dstFresh) {
+		// 只有真正写入才更新索引：索引只服务 verify/repair 的自检，比对已不再依赖它。
+		if needWrite {
 			dstMtime := f.MtimeNano
 			if st, err := os.Stat(absDstFile); err == nil {
 				dstMtime = st.ModTime().UnixNano()
