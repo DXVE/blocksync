@@ -47,7 +47,7 @@ const usageText = `blocksync ` + version.Version + ` —— 大目录/大文件�
 通用选项:
   --dry-run     测试比对：只报告要同步的内容与具体文件，不写任何数据文件
   --workers N   哈希线程数，默认等于 CPU 核数
-  --lb BYTES    粗块大小，默认 4194304（4 MiB）
+  --lb BYTES    读取块大小，默认 4194304（4 MiB），只影响并行读取粒度
   --sb BYTES    细块大小，默认 32768（32 KiB），两端必须一致
   --yes         跳过首次同步、含删除、输入为空时的人工确认（供脚本调用）
   --allow-mass-delete  删除数量超过安全上限时仍继续（确认无误再用）
@@ -404,7 +404,7 @@ func cmdRepair(args []string) error {
 		local = cfg.SrcDir
 	}
 	if !scan.ValidateBlocks(*lb, *sb) {
-		return fmt.Errorf("块大小非法：粗块 %d 必须大于细块 %d 且能被其整除", *lb, *sb)
+		return fmt.Errorf("块大小非法：读取块 %d 必须大于细块 %d 且能被其整除", *lb, *sb)
 	}
 	if st, err := os.Stat(local); err != nil || !st.IsDir() {
 		return fmt.Errorf("目录不存在: %s", local)

@@ -1,4 +1,4 @@
-// 单遍复制整个文件并生成块索引：一次读取同时计算哈希与写入目标。
+// 单遍复制整个文件并生成细块索引：一次读取同时计算细块哈希与写入目标。
 package scan
 
 import (
@@ -44,8 +44,6 @@ func CopyFull(src, dst string, lb, sb int64) (*index.File, error) {
 			return nil, err
 		}
 		lbIdx := off / lb
-		h := sha256.Sum256(buf[:n])
-		copy(nf.LBHashes[lbIdx*index.HashLen:], h[:])
 		base := lbIdx * perLB * index.HashLen
 		for j := int64(0); j < perLB; j++ {
 			so := j * sb

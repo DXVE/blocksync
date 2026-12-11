@@ -178,7 +178,7 @@ func Run(o Options) (*Report, error) {
 		}
 	}
 	if !scan.ValidateBlocks(o.LB, o.SB) {
-		return nil, fmt.Errorf("块大小非法：粗块 %d 必须大于细块 %d 且能被其整除", o.LB, o.SB)
+		return nil, fmt.Errorf("块大小非法：读取块 %d 必须大于细块 %d 且能被其整除", o.LB, o.SB)
 	}
 	for _, p := range []string{o.Source, o.Target} {
 		st, err := os.Stat(p)

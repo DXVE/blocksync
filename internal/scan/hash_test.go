@@ -101,7 +101,7 @@ func TestScanDiffMutations(t *testing.T) {
 			copy(b[testSB-4:testSB+4], []byte("BOUNDARY"))
 			return b
 		}},
-		{"粗块中间", func(b []byte) []byte {
+		{"读取块中间", func(b []byte) []byte {
 			copy(b[testLB+1234:testLB+1300], rndBytes(66, 9))
 			return b
 		}},

@@ -1,4 +1,4 @@
-// 每文件块索引的编解码与磁盘存储；索引按文件独立存放，体积约为文件大小的 1/1024。
+// 每文件细块索引的编解码与磁盘存储；索引按文件独立存放，体积约为文件大小的 1/1024。
 package index
 
 import (
@@ -15,26 +15,25 @@ import (
 )
 
 const (
-	DefaultLBSize = 4 << 20  // 4 MiB 粗块
-	DefaultSBSize = 32 << 10 // 32 KiB 细块
+	DefaultLBSize = 4 << 20  // 4 MiB 读取块
+	DefaultSBSize = 32 << 10 // 32 KiB 细块，索引与比对的最小单位
 	HashLen       = 32
 
-	indexMagic   = "BLKIDX2\x00"
-	indexVersion = uint32(2)
+	indexMagic   = "BLKIDX3\x00"
+	indexVersion = uint32(3)
 	indexExt     = ".idx"
 
-	// 头部布局：magic(8) version(4) LB(4) SB(4) hashLen(4) size(8) mtime(8) nLB(8) nSB(8)
-	fixedHeader = 56
+	// 头部布局：magic(8) version(4) LB(4) SB(4) hashLen(4) size(8) mtime(8) nSB(8)
+	fixedHeader = 48
 	sizeOffset  = 24 // 头部内文件长度的起始位置，供只读长度时使用
 )
 
-// File 单个文件的块索引。
+// File 单个文件的细块索引。LB 只记录扫描时的读取粒度，不保存粗块哈希。
 type File struct {
 	LB        uint32
 	SB        uint32
 	Size      uint64
 	MtimeNano int64
-	LBHashes  []byte // nLB * HashLen
 	SBHashes  []byte // nSB * HashLen
 }
 
@@ -49,20 +48,17 @@ func BlockCount(size, bs int64) int64 {
 // New 分配一个大小匹配的索引。
 func New(lb, sb uint32, size uint64, mtime int64) *File {
 	f := &File{LB: lb, SB: sb, Size: size, MtimeNano: mtime}
-	f.LBHashes = make([]byte, BlockCount(int64(size), int64(lb))*HashLen)
 	f.SBHashes = make([]byte, BlockCount(int64(size), int64(sb))*HashLen)
 	return f
 }
 
-func (f *File) NLB() int64 { return int64(len(f.LBHashes) / HashLen) }
 func (f *File) NSB() int64 { return int64(len(f.SBHashes) / HashLen) }
 
-func (f *File) LBHash(i int64) []byte { return f.LBHashes[i*HashLen : (i+1)*HashLen] }
 func (f *File) SBHash(i int64) []byte { return f.SBHashes[i*HashLen : (i+1)*HashLen] }
 
 // encodeLen 返回序列化后的字节数。
 func (f *File) encodeLen() int {
-	return fixedHeader + len(f.LBHashes) + len(f.SBHashes)
+	return fixedHeader + len(f.SBHashes)
 }
 
 // Encode 序列化，字节布局与机器字节序无关。
@@ -83,9 +79,8 @@ func (f *File) writeTo(w io.Writer) error {
 	binary.LittleEndian.PutUint32(head[20:], HashLen)
 	binary.LittleEndian.PutUint64(head[24:], f.Size)
 	binary.LittleEndian.PutUint64(head[32:], uint64(f.MtimeNano))
-	binary.LittleEndian.PutUint64(head[40:], uint64(f.NLB()))
-	binary.LittleEndian.PutUint64(head[48:], uint64(f.NSB()))
-	for _, part := range [][]byte{head[:], f.LBHashes, f.SBHashes} {
+	binary.LittleEndian.PutUint64(head[40:], uint64(f.NSB()))
+	for _, part := range [][]byte{head[:], f.SBHashes} {
 		if _, err := w.Write(part); err != nil {
 			return err
 		}
@@ -112,6 +107,9 @@ func Decode(b []byte) (*File, error) {
 	pos += 4
 	f.SB = binary.LittleEndian.Uint32(b[pos:])
 	pos += 4
+	if f.LB == 0 || f.SB == 0 || f.LB <= f.SB || f.LB%f.SB != 0 {
+		return nil, fmt.Errorf("块参数非法：读取块 %d，细块 %d", f.LB, f.SB)
+	}
 	hashLen := binary.LittleEndian.Uint32(b[pos:])
 	pos += 4
 	if hashLen != HashLen {
@@ -121,22 +119,15 @@ func Decode(b []byte) (*File, error) {
 	pos += 8
 	f.MtimeNano = int64(binary.LittleEndian.Uint64(b[pos:]))
 	pos += 8
-	nLB := int64(binary.LittleEndian.Uint64(b[pos:]))
-	pos += 8
 	nSB := int64(binary.LittleEndian.Uint64(b[pos:]))
 	pos += 8
-	if want := BlockCount(int64(f.Size), int64(f.LB)); want != nLB {
-		return nil, fmt.Errorf("LB 块数不符：索引 %d，期望 %d", nLB, want)
-	}
 	if want := BlockCount(int64(f.Size), int64(f.SB)); want != nSB {
 		return nil, fmt.Errorf("SB 块数不符：索引 %d，期望 %d", nSB, want)
 	}
-	need := int64(fixedHeader) + (nLB+nSB)*HashLen
+	need := int64(fixedHeader) + nSB*HashLen
 	if int64(len(b)) != need {
 		return nil, fmt.Errorf("索引长度不符：实际 %d，期望 %d", len(b), need)
 	}
-	f.LBHashes = append([]byte(nil), b[pos:pos+int(nLB*HashLen)]...)
-	pos += int(nLB * HashLen)
 	f.SBHashes = append([]byte(nil), b[pos:pos+int(nSB*HashLen)]...)
 	return f, nil
 }
@@ -149,7 +140,6 @@ func (f *File) ContentDigest() [HashLen]byte {
 	binary.LittleEndian.PutUint64(head[8:], f.Size)
 	h := sha256.New()
 	h.Write(head[:])
-	h.Write(f.LBHashes)
 	h.Write(f.SBHashes)
 	var out [HashLen]byte
 	copy(out[:], h.Sum(nil))
@@ -164,7 +154,7 @@ func (f *File) EqualContent(g *File) bool {
 	if f.LB != g.LB || f.SB != g.SB || f.Size != g.Size {
 		return false
 	}
-	if len(f.LBHashes) != len(g.LBHashes) || len(f.SBHashes) != len(g.SBHashes) {
+	if len(f.SBHashes) != len(g.SBHashes) {
 		return false
 	}
 	return f.ContentDigest() == g.ContentDigest()

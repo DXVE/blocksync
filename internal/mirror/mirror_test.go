@@ -386,6 +386,34 @@ func TestMissingTargetIndexDoesNotRewrite(t *testing.T) {
 	}
 }
 
+// 旧版或损坏的索引不能影响同步：本轮按真实内容重扫，并在无数据写入时重建索引。
+func TestCorruptIndexIsRebuiltWithoutDataWrite(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	data := rnd(300*1024, 27)
+	write(t, filepath.Join(src, "a.bin"), data)
+	run(t, src, dst, false)
+
+	idxPath := filepath.Join(dst, ".blocksync", "idx", "a.bin.idx")
+	if err := os.WriteFile(idxPath, []byte("BLKIDX2\x00broken"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rep := run(t, src, dst, false)
+	if rep.FilesChanged != 0 || rep.BytesWritten != 0 {
+		t.Fatalf("索引损坏不应触发数据写入，实际改动 %d 个、写入 %d 字节", rep.FilesChanged, rep.BytesWritten)
+	}
+	idx, err := index.NewStore(state.Dir(dst)).Load("a.bin")
+	if err != nil {
+		t.Fatalf("同步后应重建索引: %v", err)
+	}
+	res, err := scan.ScanFull(filepath.Join(dst, "a.bin"), tLB, tSB, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !idx.EqualContent(res.New) {
+		t.Fatal("重建后的索引应与磁盘内容一致")
+	}
+}
+
 func TestIndexesNotRewrittenAfterUpdate(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
 	p := filepath.Join(src, "a.vmdk")
@@ -742,4 +770,35 @@ func TestRescansTargetDrift(t *testing.T) {
 	if got, err := os.ReadFile(dstFile); err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("应重扫目标并修复漂移: err=%v", err)
 	}
+}
+
+// 源文件在大小与 mtime 不变的情况下被改写时，仍必须按细块哈希发现差异并写回。
+func TestSourceRewriteWithSameMtimeStillWrites(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	srcFile := filepath.Join(src, "a.bin")
+	data := rnd(200<<10, 93)
+	write(t, srcFile, data)
+	if _, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes}); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := os.Stat(srcFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := append([]byte(nil), data...)
+	copy(bad[4096:5120], rnd(1024, 94))
+	write(t, srcFile, bad)
+	if err := os.Chtimes(srcFile, st.ModTime(), st.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := Run(Options{Source: src, Target: dst, LB: tLB, SB: tSB, Excludes: scan.DefaultExcludes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.FilesChanged != 1 || rep.BytesWritten == 0 {
+		t.Fatalf("保时间戳的源改写应被发现并写回，实际改动 %d 个、写入 %d 字节", rep.FilesChanged, rep.BytesWritten)
+	}
+	equalTrees(t, src, dst)
 }

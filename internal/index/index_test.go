@@ -2,6 +2,7 @@ package index
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"testing"
 )
 
@@ -13,10 +14,6 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 			h := sha256.Sum256([]byte{byte(i), byte(i >> 8)})
 			copy(f.SBHash(i), h[:])
 		}
-		for i := int64(0); i < f.NLB(); i++ {
-			h := sha256.Sum256([]byte{byte(i), 0xFF})
-			copy(f.LBHash(i), h[:])
-		}
 		g, err := Decode(f.Encode())
 		if err != nil {
 			t.Fatalf("size=%d: %v", size, err)
@@ -27,7 +24,7 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 		if !g.EqualContent(f) {
 			t.Fatalf("size=%d: 内容摘要不一致", size)
 		}
-		if g.NSB() != f.NSB() || g.NLB() != f.NLB() {
+		if g.NSB() != f.NSB() {
 			t.Fatalf("size=%d: 块数不一致", size)
 		}
 	}
@@ -41,6 +38,16 @@ func TestDecodeRejectsCorruption(t *testing.T) {
 		"截断":   enc[:len(enc)-1],
 		"魔数错":  append([]byte("XXXXXXX\x00"), enc[8:]...),
 		"多余字节": append(append([]byte(nil), enc...), 0),
+		"旧版本": func() []byte {
+			b := append([]byte(nil), enc...)
+			binary.LittleEndian.PutUint32(b[8:], 2)
+			return b
+		}(),
+		"细块为零": func() []byte {
+			b := append([]byte(nil), enc...)
+			binary.LittleEndian.PutUint32(b[16:], 0)
+			return b
+		}(),
 	}
 	for name, b := range cases {
 		if _, err := Decode(b); err == nil {
@@ -90,7 +97,7 @@ func TestStoreSaveLoadDelete(t *testing.T) {
 	}
 }
 
-// 旧版格式（BLKIDX1、含 FileDigest）应被拒绝，交由调用方重扫重建。
+// 旧版格式（BLKIDX1）应被拒绝，交由调用方重扫重建。
 func TestDecodeRejectsOldFormat(t *testing.T) {
 	old := append([]byte("BLKIDX1\x00"), make([]byte, 120)...)
 	if _, err := Decode(old); err == nil {

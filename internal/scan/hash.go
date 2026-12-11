@@ -1,4 +1,4 @@
-// 并行块哈希与差异区间计算；一次读取同时求两级哈希，按细块哈希比较定位变化。
+// 并行细块哈希与差异区间计算；一次读取按细块求哈希，直接比较细块定位变化。
 package scan
 
 import (
@@ -26,8 +26,7 @@ type Result struct {
 
 type lbHashes struct {
 	idx int64
-	lb  [index.HashLen]byte
-	sb  []byte // 该粗块内全部细块哈希
+	sb  []byte // 该读取块内全部细块哈希
 }
 
 // ValidateBlocks 校验块参数合法性。
@@ -84,7 +83,7 @@ func mapLBs(f *os.File, size, lb, sb int64, workers int, fn func(*lbHashes)) err
 					setErr(err)
 					continue
 				}
-				h := &lbHashes{idx: i, lb: sha256.Sum256(buf[:n]), sb: make([]byte, perLB*index.HashLen)}
+				h := &lbHashes{idx: i, sb: make([]byte, perLB*index.HashLen)}
 				for j := int64(0); j < perLB; j++ {
 					so := j * sb
 					if so >= n {
@@ -140,7 +139,6 @@ func ScanFull(p string, lb, sb int64, workers int) (*Result, error) {
 
 	perLB := lb / sb
 	err = mapLBs(f, size, lb, sb, workers, func(h *lbHashes) {
-		copy(nf.LBHashes[h.idx*index.HashLen:], h.lb[:])
 		base := h.idx * perLB * index.HashLen
 		end := base + int64(len(h.sb))
 		if end > int64(len(nf.SBHashes)) {
@@ -178,13 +176,12 @@ func ScanDiff(p string, lb, sb int64, old *index.File, workers int) (*Result, er
 	defer f.Close()
 
 	perLB := lb / sb
-	nLB := nf.NLB()
+	nLB := index.BlockCount(size, lb)
 	compatible := old != nil && old.LB == uint32(lb) && old.SB == uint32(sb)
 	lbRanges := make([][]Range, nLB)
 	var changedBytes uint64
 
 	err = mapLBs(f, size, lb, sb, workers, func(h *lbHashes) {
-		copy(nf.LBHashes[h.idx*index.HashLen:], h.lb[:])
 		base := h.idx * perLB * index.HashLen
 		end := base + int64(len(h.sb))
 		if end > int64(len(nf.SBHashes)) {
