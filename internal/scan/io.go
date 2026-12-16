@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 )
 
@@ -21,15 +22,44 @@ type File struct {
 	ctx context.Context
 }
 
+var bufferPool sync.Pool
+
+// GetBuffer 返回容量不小于 size 的缓冲，供大块读写复用；用完调用 PutBuffer 归还。
+func GetBuffer(size int) []byte {
+	if v := bufferPool.Get(); v != nil {
+		if b, ok := v.([]byte); ok && cap(b) >= size {
+			return b[:size]
+		}
+	}
+	return make([]byte, size)
+}
+
+// PutBuffer 归还 GetBuffer 取得的缓冲；超过上限的大缓冲直接丢弃交由 GC 回收。
+func PutBuffer(b []byte) {
+	if cap(b) == 0 || cap(b) > 64<<20 {
+		return
+	}
+	bufferPool.Put(b[:0])
+}
+
 // OpenFile 按 os.OpenFile 的方式打开文件，后续 I/O 受 ctx 与单次超时约束。
 func OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (*File, error) {
+	return openFile(ctx, name, flag, perm, false)
+}
+
+// OpenFileSequential 同 OpenFile，并提示系统按顺序访问（整文件扫描与复制使用）。
+func OpenFileSequential(ctx context.Context, name string, flag int, perm os.FileMode) (*File, error) {
+	return openFile(ctx, name, flag, perm, true)
+}
+
+func openFile(ctx context.Context, name string, flag int, perm os.FileMode, sequential bool) (*File, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(name, flag, perm)
+	f, err := openPlatformFile(name, flag, perm, sequential)
 	if err != nil {
 		return nil, err
 	}
