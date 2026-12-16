@@ -2,6 +2,7 @@ package scan
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -29,7 +30,7 @@ func TestCopyFullMatchesScanFull(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := CopyFull(src, dst, testLB, testSB)
+			got, err := CopyFull(context.Background(), src, dst, testLB, testSB)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -43,7 +44,7 @@ func TestCopyFullMatchesScanFull(t *testing.T) {
 			if !dstInfo.ModTime().Equal(srcInfo.ModTime()) {
 				t.Fatalf("修改时间未还原: %v vs %v", dstInfo.ModTime(), srcInfo.ModTime())
 			}
-			want, err := ScanFull(src, testLB, testSB, 2)
+			want, err := ScanFull(context.Background(), src, testLB, testSB, 2)
 			if err != nil {
 				t.Fatal(err)
 			}

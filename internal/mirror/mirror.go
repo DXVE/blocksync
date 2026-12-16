@@ -3,6 +3,7 @@
 package mirror
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -64,6 +65,9 @@ type Options struct {
 	ConfirmAlways bool
 
 	// ExpectSrc/ExpectDst 是界面声明的期望方向；非空时要求与本次参数逐字有序一致。
+	// Ctx 取消时中止本次运行并返回 ErrAborted；为 nil 表示不可取消。
+	Ctx context.Context
+
 	// 界面显示的与实际执行的由同一处裁决，界面上写错方向也执行不了。
 	ExpectSrc, ExpectDst string
 	// Protected 是本次已被只读占用的目录，仅用于把系统报错翻译成可读提示。
@@ -103,6 +107,9 @@ func addName(dst *[]string, rel string) {
 
 // ErrCancelled 用户在确认阶段取消，未写入任何文件。
 var ErrCancelled = errors.New("已取消：未写入任何文件")
+
+// ErrAborted 运行中收到取消请求：已写入的部分不回滚，重新运行会继续补齐。
+var ErrAborted = errors.New("已取消：已写入的部分不回滚，重新运行会继续补齐")
 
 // NeedsConfirm 首次同步、含删除、或输入为空（等于清空输出）时确认。
 // 三者都只依赖计数与目录存在性，不做任何比较。
@@ -167,7 +174,22 @@ type Report struct {
 }
 
 // Run 把 Source 目录镜像到 Target 目录。
+// 运行中 Ctx 被取消时返回 ErrAborted，底层 I/O 的取消错误都在此归并。
 func Run(o Options) (*Report, error) {
+	if o.Ctx == nil {
+		o.Ctx = context.Background()
+	}
+	rep, err := runSync(o)
+	if err != nil && o.Ctx.Err() != nil && !errors.Is(err, ErrCancelled) {
+		return nil, ErrAborted
+	}
+	return rep, err
+}
+
+func runSync(o Options) (*Report, error) {
+	if o.Ctx.Err() != nil {
+		return nil, o.Ctx.Err()
+	}
 	if o.ExpectSrc != "" || o.ExpectDst != "" {
 		if o.ExpectSrc == "" || o.ExpectDst == "" {
 			return nil, errors.New("方向校验参数不完整：期望的输入目录与输出目录必须成对提供")
@@ -214,11 +236,11 @@ func Run(o Options) (*Report, error) {
 
 	dstStore := index.NewStore(state.Dir(o.Target))
 
-	srcFiles, skipped, err := scan.WalkStats(o.Source, o.Excludes)
+	srcFiles, skipped, err := scan.WalkStats(o.Ctx, o.Source, o.Excludes)
 	if err != nil {
 		return nil, fmt.Errorf("扫描输入目录失败: %w", err)
 	}
-	dstFiles, err := scan.Walk(o.Target, o.Excludes)
+	dstFiles, err := scan.Walk(o.Ctx, o.Target, o.Excludes)
 	if err != nil {
 		return nil, fmt.Errorf("扫描输出目录失败: %w", err)
 	}
@@ -244,7 +266,8 @@ func Run(o Options) (*Report, error) {
 		}
 		dels = append(dels, f)
 	}
-	w := scan.Workers(o.Workers)
+	wSrc := scan.WorkersFor(o.Source, o.Workers)
+	wDst := scan.WorkersFor(o.Target, o.Workers)
 
 	plan := buildPlan(o, srcFiles, dstMap, dels)
 	if !o.DryRun {
@@ -279,6 +302,9 @@ func Run(o Options) (*Report, error) {
 		fmt.Fprintln(out, "同步任务开始…")
 	}
 	for i, f := range srcFiles {
+		if o.Ctx.Err() != nil {
+			return nil, o.Ctx.Err()
+		}
 		rep.FilesScanned++
 		absSrcFile := filepath.Join(o.Source, filepath.FromSlash(f.Rel))
 		absDstFile := filepath.Join(o.Target, filepath.FromSlash(f.Rel))
@@ -310,7 +336,7 @@ func Run(o Options) (*Report, error) {
 		// 目标侧每轮当场重扫：比对依据永远是两侧磁盘上的真实字节，不信任任何历史索引。
 		var dstIdx *index.File
 		if dstExists {
-			dres, err := scan.ScanFull(absDstFile, o.LB, o.SB, w)
+			dres, err := scan.ScanFull(o.Ctx, absDstFile, o.LB, o.SB, wDst)
 			if err != nil {
 				return nil, fmt.Errorf("读取目标文件 %s 失败: %w", f.Rel, err)
 			}
@@ -332,7 +358,7 @@ func Run(o Options) (*Report, error) {
 			if err := ensureDistinct(absSrcFile, absDstFile); err != nil {
 				return nil, err
 			}
-			nf, err := scan.CopyFull(absSrcFile, absDstFile, o.LB, o.SB)
+			nf, err := scan.CopyFull(o.Ctx, absSrcFile, absDstFile, o.LB, o.SB)
 			if err != nil {
 				return nil, fmt.Errorf("写入 %s 失败%s: %w", f.Rel, o.protectHint(absDstFile), err)
 			}
@@ -340,7 +366,7 @@ func Run(o Options) (*Report, error) {
 			copied = true
 			rep.BytesRead += nf.Size
 		} else {
-			res, err := scan.ScanDiff(absSrcFile, o.LB, o.SB, dstIdx, w)
+			res, err := scan.ScanDiff(o.Ctx, absSrcFile, o.LB, o.SB, dstIdx, wSrc)
 			if err != nil {
 				return nil, fmt.Errorf("比对 %s 失败: %w", f.Rel, err)
 			}
@@ -400,7 +426,7 @@ func Run(o Options) (*Report, error) {
 					// 区间写入只覆盖变化块，其余字节沿用目标现状；目标如果在扫描后
 					// 被改动过，沿用下来的就不再是索引描述的内容，必须中止重来。
 					// 复核放在 copyRanges 打开目标句柄之后，避免检查与写入之间被替换。
-					if err := copyRanges(absSrcFile, absDstFile, ranges, int64(newIdx.Size), f.MtimeNano, dstIdx); err != nil {
+					if err := copyRanges(o.Ctx, absSrcFile, absDstFile, ranges, int64(newIdx.Size), f.MtimeNano, dstIdx); err != nil {
 						return nil, fmt.Errorf("写入 %s 失败%s: %w", f.Rel, o.protectHint(absDstFile), err)
 					}
 					rep.BytesRead += changedBytes
@@ -410,7 +436,7 @@ func Run(o Options) (*Report, error) {
 				// 整份重读目标可能持续数分钟，先出一行说明当前动作。
 				// 带 [i/N] 与结果行同号：界面就地替换同一行显示「校验」，完成行再替换回来。
 				fmt.Fprintf(out, "[%d/%d] %s  %s  %s\n", i+1, total, VerifyMarker, f.Rel, scan.FormatSize(uint64(newIdx.Size)))
-				got, err := scan.ScanFull(absDstFile, o.LB, o.SB, w)
+				got, err := scan.ScanFull(o.Ctx, absDstFile, o.LB, o.SB, wDst)
 				if err != nil {
 					return nil, fmt.Errorf("校验 %s 失败: %w", f.Rel, err)
 				}
@@ -451,6 +477,9 @@ func Run(o Options) (*Report, error) {
 		}
 	}
 	for j, f := range dels {
+		if o.Ctx.Err() != nil {
+			return nil, o.Ctx.Err()
+		}
 		abs := filepath.Join(o.Target, filepath.FromSlash(f.Rel))
 		idx := len(srcFiles) + j + 1
 		rep.FilesDeleted++
@@ -796,8 +825,8 @@ func saveIndex(store *index.Store, rel string, f *index.File, mtime int64) error
 // copyRanges 按区间从源文件复制到目标文件，最后截断到源长度并还原修改时间。
 // expect 非空时，在打开目标句柄之后立刻复核其大小与修改时间仍与用于计算区间的
 // 索引一致：句柄已打开，复核与写入之间不再有可被替换的窗口。
-func copyRanges(srcPath, dstPath string, ranges []scan.Range, size int64, mtimeNano int64, expect *index.File) error {
-	sf, err := os.Open(srcPath)
+func copyRanges(ctx context.Context, srcPath, dstPath string, ranges []scan.Range, size int64, mtimeNano int64, expect *index.File) error {
+	sf, err := scan.OpenFile(ctx, srcPath, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
@@ -805,7 +834,7 @@ func copyRanges(srcPath, dstPath string, ranges []scan.Range, size int64, mtimeN
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
 		return err
 	}
-	df, err := os.OpenFile(dstPath, os.O_CREATE|os.O_RDWR, 0o644)
+	df, err := scan.OpenFile(ctx, dstPath, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return err
 	}

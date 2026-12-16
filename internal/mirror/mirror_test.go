@@ -2,6 +2,8 @@ package mirror
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -106,7 +108,7 @@ func TestCopyRangesDetectsShortSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	ranges := []scan.Range{{Off: 0, Len: 4096}, {Off: 4096, Len: 904}}
-	if err := copyRanges(src, dst, ranges, 5000, 0, nil); err == nil {
+	if err := copyRanges(context.Background(), src, dst, ranges, 5000, 0, nil); err == nil {
 		t.Fatal("源文件短读应返回错误，实际静默写入了目标")
 	}
 }
@@ -355,7 +357,7 @@ func TestStaleIndexHealedWithoutWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := scan.ScanFull(filepath.Join(dst, "a.bin"), tLB, tSB, 2)
+	res, err := scan.ScanFull(context.Background(), filepath.Join(dst, "a.bin"), tLB, tSB, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,7 +407,7 @@ func TestCorruptIndexIsRebuiltWithoutDataWrite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("同步后应重建索引: %v", err)
 	}
-	res, err := scan.ScanFull(filepath.Join(dst, "a.bin"), tLB, tSB, 2)
+	res, err := scan.ScanFull(context.Background(), filepath.Join(dst, "a.bin"), tLB, tSB, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -801,4 +803,22 @@ func TestSourceRewriteWithSameMtimeStillWrites(t *testing.T) {
 		t.Fatalf("保时间戳的源改写应被发现并写回，实际改动 %d 个、写入 %d 字节", rep.FilesChanged, rep.BytesWritten)
 	}
 	equalTrees(t, src, dst)
+}
+
+// 上下文已取消时 Run 直接返回 ErrAborted，不做任何写入。
+func TestRunCanceledContext(t *testing.T) {
+	root := t.TempDir()
+	a, b := filepath.Join(root, "a"), filepath.Join(root, "b")
+	if err := os.MkdirAll(a, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := Run(Options{Source: a, Target: b, LB: tLB, SB: tSB, Ctx: ctx})
+	if !errors.Is(err, ErrAborted) {
+		t.Fatalf("取消的运行应返回 ErrAborted，得到 %v", err)
+	}
 }

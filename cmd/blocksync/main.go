@@ -3,12 +3,14 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -74,7 +76,7 @@ func runCLI(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "参数错误：%v\n\n", err)
 		fmt.Fprint(os.Stderr, usageText)
-		return 2
+		return 1
 	}
 	// 会产生写入的子命令默认落盘到本机日志目录，事后可按目录回溯；
 	// 图形界面总会显式传入 --log-file，因此不会多出一份默认日志。
@@ -115,7 +117,7 @@ func isTerminal(f *os.File) bool {
 func dispatch(args []string) int {
 	if len(args) < 1 {
 		fmt.Fprint(os.Stderr, usageText)
-		return 2
+		return 1
 	}
 	cmd := args[0]
 	var err error
@@ -141,10 +143,13 @@ func dispatch(args []string) int {
 	default:
 		fmt.Fprintf(os.Stderr, "未知子命令 %q\n\n", cmd)
 		fmt.Fprint(os.Stderr, usageText)
-		return 2
+		return 1
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "错误: %v\n", err)
+		if errors.Is(err, mirror.ErrCancelled) || errors.Is(err, mirror.ErrAborted) {
+			return 2
+		}
 		return 1
 	}
 	return 0
@@ -416,17 +421,17 @@ func cmdRepair(args []string) error {
 	}
 	store := index.NewStore(state.Dir(local))
 	excludes := loadExcludes(local, "")
-	files, err := scan.Walk(local, excludes)
+	files, err := scan.Walk(context.Background(), local, excludes)
 	if err != nil {
 		return fmt.Errorf("扫描目录失败: %w", err)
 	}
-	w := scan.Workers(*workers)
+	w := scan.WorkersFor(local, *workers)
 
 	var total uint64
 	for i, f := range files {
 		abs := filepath.Join(local, filepath.FromSlash(f.Rel))
 		fmt.Fprintf(os.Stderr, "[%d/%d] 建立索引 %s (%s)\n", i+1, len(files), f.Rel, scan.FormatSize(uint64(f.Size)))
-		res, err := scan.ScanFull(abs, *lb, *sb, w)
+		res, err := scan.ScanFull(context.Background(), abs, *lb, *sb, w)
 		if err != nil {
 			return fmt.Errorf("扫描 %s 失败: %w", f.Rel, err)
 		}
@@ -453,9 +458,39 @@ func cmdRepair(args []string) error {
 
 // ---------- sync ----------
 
+// inputLine 是标准输入的一行及其读取错误。
+type inputLine struct {
+	text string
+	err  error
+}
+
+// startInput 启动唯一的 stdin 读取协程：cancel 行触发取消，其余行送入 answers 供确认流程读取。
+func startInput(ctx context.Context, cancel context.CancelFunc) <-chan inputLine {
+	answers := make(chan inputLine, 8)
+	go func() {
+		defer close(answers)
+		for {
+			s, err := stdin.ReadString('\n')
+			if err == nil && strings.EqualFold(strings.TrimSpace(s), "cancel") {
+				cancel()
+				continue
+			}
+			select {
+			case answers <- inputLine{s, err}:
+			case <-ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return answers
+}
+
 // askPlan 在实际写入前展示路径与计划并要求确认；非交互输入按取消处理。
 // 两个路径与各自角色每次都摆出来让人核对，数据丢失的原因等明细只进日志文件。
-func askPlan(p mirror.Plan) (bool, error) {
+func askPlan(ctx context.Context, answers <-chan inputLine, p mirror.Plan) (bool, error) {
 	fmt.Printf("\n输入目录（只读）：%s\n输出目录（镜像覆盖）：%s\n", p.Source, p.Target)
 	fmt.Print(p.Summary())
 	if logDetail != nil {
@@ -463,7 +498,18 @@ func askPlan(p mirror.Plan) (bool, error) {
 	}
 	fmt.Println(mirror.ConfirmMarker + "。")
 	fmt.Print("确认继续？[y/N]: ")
-	line, err := stdin.ReadString('\n')
+	var line string
+	var err error
+	select {
+	case in, ok := <-answers:
+		if ok {
+			line, err = in.text, in.err
+		} else {
+			err = io.EOF
+		}
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
 	line = strings.ToLower(strings.TrimSpace(line))
 	// 非终端输入不会回显回车，补一个换行，避免后续输出与提示行挤在一起
 	if st, e := os.Stdin.Stat(); e == nil && st.Mode()&os.ModeCharDevice == 0 {
@@ -508,6 +554,20 @@ func cmdSync(args []string) error {
 	if err := mirror.CheckRoots(src, dst); err != nil {
 		return err
 	}
+	// 取消通道：stdin 收到 cancel 行或进程收到中断信号时取消本次运行。
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	answers := startInput(ctx, cancel)
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt)
+	defer signal.Stop(sigCh)
+	go func() {
+		select {
+		case <-sigCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	warnLegacyExcludes(src)
 
 	if !*quiet {
@@ -527,12 +587,13 @@ func cmdSync(args []string) error {
 	}
 	var confirm func(mirror.Plan) (bool, error)
 	if !*yes {
-		confirm = askPlan
+		confirm = func(p mirror.Plan) (bool, error) { return askPlan(ctx, answers, p) }
 	}
 	// 写入前的路径确认：无论谁启动、无论是否首次或含删除，每次真实写入都确认
 	confirmAlways := !*dry
 	start := time.Now()
 	rep, err := mirror.Run(mirror.Options{
+		Ctx:             ctx,
 		Source:          src,
 		Target:          dst,
 		LB:              *lb,
@@ -752,11 +813,11 @@ func cmdVerify(args []string) error {
 func verifyDir(local string, workers int, quiet bool) error {
 	store := index.NewStore(state.Dir(local))
 	excludes := loadExcludes(local, "")
-	files, err := scan.Walk(local, excludes)
+	files, err := scan.Walk(context.Background(), local, excludes)
 	if err != nil {
 		return fmt.Errorf("扫描目录失败: %w", err)
 	}
-	w := scan.Workers(workers)
+	w := scan.WorkersFor(local, workers)
 	disk := map[string]bool{}
 	bad := 0
 	for i, f := range files {
@@ -774,7 +835,7 @@ func verifyDir(local string, workers int, quiet bool) error {
 			bad++
 			continue
 		}
-		res, err := scan.ScanFull(abs, int64(old.LB), int64(old.SB), w)
+		res, err := scan.ScanFull(context.Background(), abs, int64(old.LB), int64(old.SB), w)
 		if err != nil {
 			fmt.Printf("无法读取  %s: %v\n", f.Rel, err)
 			bad++

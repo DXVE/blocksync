@@ -2,6 +2,7 @@ package mirror
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -405,7 +406,7 @@ func TestTargetChangedAfterScanAborts(t *testing.T) {
 	if err := os.Truncate(dstFile, 1024); err != nil {
 		t.Fatal(err)
 	}
-	err := copyRanges(srcFile, dstFile, nil, int64(len(data)), 0, expect)
+	err := copyRanges(context.Background(), srcFile, dstFile, nil, int64(len(data)), 0, expect)
 	if err == nil || !strings.Contains(err.Error(), "扫描后被改动") {
 		t.Fatalf("目标在扫描后被改动时必须中止，实际 %v", err)
 	}
@@ -565,7 +566,7 @@ func TestTrashIsExcluded(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	files, err := scan.Walk(dst, scan.DefaultExcludes)
+	files, err := scan.Walk(context.Background(), dst, scan.DefaultExcludes)
 	if err != nil {
 		t.Fatal(err)
 	}

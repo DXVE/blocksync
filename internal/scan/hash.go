@@ -3,6 +3,7 @@ package scan
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"os"
 	"runtime"
@@ -42,7 +43,7 @@ func Workers(n int) int {
 	return runtime.NumCPU()
 }
 
-func mapLBs(f *os.File, size, lb, sb int64, workers int, fn func(*lbHashes)) error {
+func mapLBs(f *File, size, lb, sb int64, workers int, fn func(*lbHashes)) error {
 	perLB := lb / sb
 	nLB := index.BlockCount(size, lb)
 	if nLB == 0 {
@@ -121,8 +122,13 @@ func mapLBs(f *os.File, size, lb, sb int64, workers int, fn func(*lbHashes)) err
 }
 
 // ScanFull 单遍扫描整个文件，产出完整索引，并把整个文件视为变更。
-func ScanFull(p string, lb, sb int64, workers int) (*Result, error) {
-	st, err := os.Stat(p)
+func ScanFull(ctx context.Context, p string, lb, sb int64, workers int) (*Result, error) {
+	f, err := OpenFile(ctx, p, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -131,11 +137,6 @@ func ScanFull(p string, lb, sb int64, workers int) (*Result, error) {
 	if size == 0 {
 		return &Result{New: nf}, nil
 	}
-	f, err := os.Open(p)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
 
 	perLB := lb / sb
 	err = mapLBs(f, size, lb, sb, workers, func(h *lbHashes) {
@@ -159,8 +160,13 @@ func ScanFull(p string, lb, sb int64, workers int) (*Result, error) {
 }
 
 // ScanDiff 与旧索引比对，返回变更区间与新的完整索引。
-func ScanDiff(p string, lb, sb int64, old *index.File, workers int) (*Result, error) {
-	st, err := os.Stat(p)
+func ScanDiff(ctx context.Context, p string, lb, sb int64, old *index.File, workers int) (*Result, error) {
+	f, err := OpenFile(ctx, p, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -169,11 +175,6 @@ func ScanDiff(p string, lb, sb int64, old *index.File, workers int) (*Result, er
 	if size == 0 {
 		return &Result{New: nf}, nil
 	}
-	f, err := os.Open(p)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
 
 	perLB := lb / sb
 	nLB := index.BlockCount(size, lb)

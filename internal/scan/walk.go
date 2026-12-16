@@ -2,6 +2,7 @@
 package scan
 
 import (
+	"context"
 	"io/fs"
 	"path"
 	"path/filepath"
@@ -155,18 +156,24 @@ func matchAtLevels(rel, pat string, anchored bool) bool {
 	return false
 }
 
-// Walk 返回 root 下所有需要同步的普通文件，按相对路径排序。
-func Walk(root string, excludes []string) ([]Entry, error) {
-	out, _, err := WalkStats(root, excludes)
+// Walk 返回 root 下所有需要同步的普通文件，按相对路径排序；ctx 取消时中止枚举。
+func Walk(ctx context.Context, root string, excludes []string) ([]Entry, error) {
+	out, _, err := WalkStats(ctx, root, excludes)
 	return out, err
 }
 
 // WalkStats 在 Walk 的基础上返回被跳过的条目（排除项与非普通文件），
 // 供调用方说明“为什么只扫描了这几个”。
-func WalkStats(root string, excludes []string) ([]Entry, []string, error) {
+func WalkStats(ctx context.Context, root string, excludes []string) ([]Entry, []string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var out []Entry
 	var skipped []string
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if e := ctx.Err(); e != nil {
+			return e
+		}
 		if err != nil {
 			return err
 		}

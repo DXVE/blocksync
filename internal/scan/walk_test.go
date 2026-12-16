@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -41,7 +42,7 @@ func TestWalkSkipsSystemDirs(t *testing.T) {
 	mk(filepath.Join(root, "$RECYCLE.BIN", "S-1-5-21-1", "desktop.ini"))
 	mk(filepath.Join(root, "System Volume Information", "tracking.db"))
 
-	files, err := Walk(root, DefaultExcludes)
+	files, err := Walk(context.Background(), root, DefaultExcludes)
 	if err != nil {
 		t.Fatalf("不应因系统目录报错: %v", err)
 	}

@@ -3,6 +3,7 @@
 package mirror
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -16,11 +17,11 @@ func TestPlanUsesCaseInsensitivePairing(t *testing.T) {
 	write(t, filepath.Join(src, "Readme.txt"), []byte("new-content"))
 	write(t, filepath.Join(dst, "readme.txt"), []byte("old-content"))
 
-	srcFiles, _, err := scan.WalkStats(src, scan.DefaultExcludes)
+	srcFiles, _, err := scan.WalkStats(context.Background(), src, scan.DefaultExcludes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dstFiles, err := scan.Walk(dst, scan.DefaultExcludes)
+	dstFiles, err := scan.Walk(context.Background(), dst, scan.DefaultExcludes)
 	if err != nil {
 		t.Fatal(err)
 	}

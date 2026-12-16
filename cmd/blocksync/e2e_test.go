@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -475,6 +478,73 @@ func TestLegacyDirExcludesIgnored(t *testing.T) {
 	run(t, "sync", a, b, testLBArg, testSBArg, "--yes")
 	if _, err := os.Stat(filepath.Join(b, "legacy.txt")); err != nil {
 		t.Fatal("旧的按目录排除文件应已停用，文件应被同步")
+	}
+}
+
+// 运行中收到 stdin 的 cancel 命令：CLI 合作式中止并返回退出码 2，日志页脚完整。
+func TestRuntimeCancelGraceful(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	_, a, b := setup(t)
+	writeFile(t, filepath.Join(a, "big.bin"), rnd(32<<20, 77))
+
+	logFile := filepath.Join(t.TempDir(), "cancel.log")
+	cmd := exec.Command(bin, "sync", a, b, testLBArg, testSBArg, "--log-file", logFile)
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stdin = inR
+	cmd.Stdout = outW
+	cmd.Stderr = outW
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	inR.Close()
+	outW.Close()
+	defer inW.Close()
+
+	var out strings.Builder
+	sc := bufio.NewScanner(outR)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	answered, cancelled := false, false
+	for sc.Scan() {
+		line := sc.Text()
+		out.WriteString(line + "\n")
+		if !answered && strings.Contains(line, mirror.ConfirmMarker) {
+			answered = true
+			_, _ = io.WriteString(inW, "y\n")
+		}
+		if answered && !cancelled && strings.Contains(line, "同步任务开始") {
+			cancelled = true
+			_, _ = io.WriteString(inW, "cancel\n")
+		}
+	}
+	outR.Close()
+	err = cmd.Wait()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 2 {
+		t.Fatalf("运行中取消应返回退出码 2，得到 %v\n%s", err, out.String())
+	}
+	if !cancelled {
+		t.Fatalf("未观察到同步开始行:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "错误: 已取消") {
+		t.Fatalf("输出应含取消说明:\n%s", out.String())
+	}
+	data, rerr := os.ReadFile(logFile)
+	if rerr != nil {
+		t.Fatalf("日志文件未生成: %v", rerr)
+	}
+	got := string(data)
+	if !strings.Contains(got, "错误: 已取消") {
+		t.Fatalf("日志应记录取消原因:\n%s", got)
+	}
+	if !strings.Contains(got, "===== 结束：退出码 2 =====") {
+		t.Fatalf("日志应写入退出码页脚:\n%s", got)
 	}
 }
 

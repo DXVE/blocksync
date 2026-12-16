@@ -2,6 +2,7 @@ package scan
 
 import (
 	"bytes"
+	"context"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -55,11 +56,11 @@ func TestScanFullStable(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "f.bin")
 	writeFile(t, p, rndBytes(300*1024, 1))
 
-	a, err := ScanFull(p, testLB, testSB, 4)
+	a, err := ScanFull(context.Background(), p, testLB, testSB, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := ScanFull(p, testLB, testSB, 1)
+	b, err := ScanFull(context.Background(), p, testLB, testSB, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,11 +75,11 @@ func TestScanFullStable(t *testing.T) {
 func TestScanDiffNoChange(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "f.bin")
 	writeFile(t, p, rndBytes(200*1024, 2))
-	base, err := ScanFull(p, testLB, testSB, 4)
+	base, err := ScanFull(context.Background(), p, testLB, testSB, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := ScanDiff(p, testLB, testSB, base.New, 4)
+	res, err := ScanDiff(context.Background(), p, testLB, testSB, base.New, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +124,7 @@ func TestScanDiffMutations(t *testing.T) {
 			orig := rndBytes(size, 3)
 			writeFile(t, p, orig)
 
-			base, err := ScanFull(p, testLB, testSB, 4)
+			base, err := ScanFull(context.Background(), p, testLB, testSB, 4)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -131,7 +132,7 @@ func TestScanDiffMutations(t *testing.T) {
 			cur := tc.mutate(append([]byte(nil), orig...))
 			writeFile(t, p, cur)
 
-			res, err := ScanDiff(p, testLB, testSB, base.New, 4)
+			res, err := ScanDiff(context.Background(), p, testLB, testSB, base.New, 4)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -146,7 +147,7 @@ func TestScanDiffMutations(t *testing.T) {
 				t.Fatalf("变更量应小于文件大小，得到 %d / %d", got, len(cur))
 			}
 			// 新索引必须与目标文件独立扫描的结果一致
-			full, err := ScanFull(p, testLB, testSB, 2)
+			full, err := ScanFull(context.Background(), p, testLB, testSB, 2)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -162,7 +163,7 @@ func TestScanDiffRepeatedRounds(t *testing.T) {
 	p := filepath.Join(dir, "f.bin")
 	cur := rndBytes(256*1024, 21)
 	writeFile(t, p, cur)
-	base, err := ScanFull(p, testLB, testSB, 4)
+	base, err := ScanFull(context.Background(), p, testLB, testSB, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +187,7 @@ func TestScanDiffRepeatedRounds(t *testing.T) {
 		}
 		writeFile(t, p, cur)
 
-		res, err := ScanDiff(p, testLB, testSB, base.New, 4)
+		res, err := ScanDiff(context.Background(), p, testLB, testSB, base.New, 4)
 		if err != nil {
 			t.Fatalf("第 %d 轮: %v", round, err)
 		}

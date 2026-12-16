@@ -308,6 +308,9 @@ const (
 	idDlgCancel = 2
 )
 
+// cancelKillDelay 是发出取消命令后等待子进程自行退出的时限，超过才强杀。
+const cancelKillDelay = 10 * time.Second
+
 // 逐文件阶段：读取（哈希或复制）、写入与校验。状态栏按它切换文案。
 const (
 	phaseCalc   = "calc"
@@ -346,7 +349,13 @@ var (
 	runPhase   string // 当前逐文件阶段：phaseCalc / phaseProc
 	runStart   time.Time
 	proc       *exec.Cmd
-	runLog     []string // 本次运行的全部输出行（仅界面线程读写），结束判定不能只看最后一批
+	runIn      *os.File // 子进程标准输入：确认答复与运行中取消命令
+	inMu       sync.Mutex
+
+	cancelPending bool      // 已请求取消，等待子进程退出
+	cancelAt      time.Time // 发出取消命令的时刻
+	killSent      bool      // 已因取消超时强杀
+	runLog        []string  // 本次运行的全部输出行（仅界面线程读写），结束判定不能只看最后一批
 
 	logPath      string // 本次界面会话的日志文件路径；由 CLI 子进程写入
 	logPathShown bool   // 日志文件路径是否已在界面上提示过
@@ -1049,6 +1058,8 @@ func startRun(dry, allowMass bool) {
 	finished, exitCode = false, 0
 	procExited, readerDone = false, false
 	cancelled = false
+	cancelPending, killSent = false, false
+	cancelAt = time.Time{}
 	runPhase = ""
 	runStart = time.Now()
 	mu.Unlock()
@@ -1111,6 +1122,9 @@ func startRun(dry, allowMass bool) {
 	inR.Close()
 	proc = cmd
 	running = true
+	mu.Lock()
+	runIn = inW
+	mu.Unlock()
 	setRunningUI(true)
 
 	go func() {
@@ -1160,7 +1174,7 @@ func startRun(dry, allowMass bool) {
 				if msgBox(body, mbYesNo|mbIconWarning|mbDefButton2) == idYes {
 					answer = "y\n"
 				}
-				_, _ = inW.Write([]byte(answer))
+				writeRunInput(answer)
 				// 确认框在读取协程里弹出，关闭后由界面线程把主窗口拉回前台
 				pPostMessageW.Call(uintptr(mainHwnd), wmBringFront, 0, 0)
 				return
@@ -1188,7 +1202,14 @@ func startRun(dry, allowMass bool) {
 
 	go func() {
 		err := cmd.Wait()
+		mu.Lock()
+		if runIn == inW {
+			runIn = nil
+		}
+		mu.Unlock()
+		inMu.Lock()
 		inW.Close()
+		inMu.Unlock()
 		cleanup() // 子进程已退出，删除临时释放的主程序
 		code := 0
 		if err != nil {
@@ -1206,6 +1227,32 @@ func startRun(dry, allowMass bool) {
 		}
 		mu.Unlock()
 	}()
+}
+
+// writeRunInput 向子进程标准输入写一行；确认答复与取消命令串行写出，避免交叉。
+func writeRunInput(s string) {
+	mu.Lock()
+	w := runIn
+	mu.Unlock()
+	if w == nil {
+		return
+	}
+	inMu.Lock()
+	_, _ = io.WriteString(w, s)
+	inMu.Unlock()
+}
+
+// requestCancel 先经 stdin 请子进程自行中止，超时未退出再由 flushUI 强杀。
+func requestCancel() {
+	mu.Lock()
+	if cancelPending {
+		mu.Unlock()
+		return
+	}
+	cancelPending = true
+	cancelAt = time.Now()
+	mu.Unlock()
+	writeRunInput("cancel\n")
 }
 
 // planLinePattern 匹配 CLI 确认摘要里的三行统计，供确认框引用。
@@ -1909,11 +1956,24 @@ func flushUI() {
 	cur, total, known := progCur, progTotal, progKnown
 	fin, code := finished, exitCode
 	wasCancelled := cancelled
+	cancelReq := cancelPending
+	cancelTime := cancelAt
+	killed := killSent
 	ph := runPhase
 	start := runStart
 	mu.Unlock()
 
 	appendLogEvents(events)
+
+	if running && cancelReq && !killed && time.Since(cancelTime) >= cancelKillDelay {
+		mu.Lock()
+		killSent = true
+		p := proc
+		mu.Unlock()
+		if p != nil && p.Process != nil {
+			_ = p.Process.Kill()
+		}
+	}
 
 	if known && total > 0 && running {
 		pSendMessageW.Call(uintptr(hProgress), pbmSetMarquee, 0, 0)
@@ -1945,8 +2005,8 @@ func flushUI() {
 		pSendMessageW.Call(uintptr(hProgress), pbmSetPos, done, 0)
 		joined := strings.Join(runLog, "\n")
 		elapsed := time.Since(start).Truncate(time.Second)
-		if wasCancelled {
-			setText(hStatus, "已取消，未写入任何文件")
+		if wasCancelled || cancelReq || code == 2 {
+			setText(hStatus, fmt.Sprintf("已取消，耗时 %s（已写入的部分不回滚）", elapsed))
 		} else if code == 0 {
 			if m := mirror.ResultPattern.FindStringSubmatch(joined); m != nil {
 				if m[1] != "" {
@@ -2083,7 +2143,7 @@ func wndProc(hwnd syscall.Handle, m uint32, wParam, lParam uintptr) uintptr {
 			if running && proc != nil && proc.Process != nil {
 				if msgBox("正在同步，确定要中止吗？\r\n\r\n已写入的部分不会回滚，重新运行会接着补齐。",
 					mbYesNo|mbIconError) == idYes {
-					_ = proc.Process.Kill()
+					requestCancel()
 					setText(hStatus, "正在中止…")
 				}
 			}

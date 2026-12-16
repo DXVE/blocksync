@@ -2,6 +2,7 @@
 package scan
 
 import (
+	"context"
 	"crypto/sha256"
 	"io"
 	"os"
@@ -12,8 +13,13 @@ import (
 )
 
 // CopyFull 把 src 复制到 dst，并在同一遍读取中生成索引；返回的索引与 ScanFull 结果一致。
-func CopyFull(src, dst string, lb, sb int64) (*index.File, error) {
-	st, err := os.Stat(src)
+func CopyFull(ctx context.Context, src, dst string, lb, sb int64) (*index.File, error) {
+	sf, err := OpenFile(ctx, src, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer sf.Close()
+	st, err := sf.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -22,12 +28,7 @@ func CopyFull(src, dst string, lb, sb int64) (*index.File, error) {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return nil, err
 	}
-	sf, err := os.Open(src)
-	if err != nil {
-		return nil, err
-	}
-	defer sf.Close()
-	df, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	df, err := OpenFile(ctx, dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 	if err != nil {
 		return nil, err
 	}
