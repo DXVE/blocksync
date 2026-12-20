@@ -64,6 +64,20 @@ func openPlatformFile(name string, flag int, perm os.FileMode, sequential bool) 
 	return os.NewFile(uintptr(h), name), nil
 }
 
+// openPlatformFileLocked 以读写方式打开并只共享读权限，阻止其他进程写入或删除。
+func openPlatformFileLocked(name string, flag int, perm os.FileMode) (*os.File, error) {
+	p, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return nil, err
+	}
+	h, err := syscall.CreateFile(p, syscall.GENERIC_READ|syscall.GENERIC_WRITE,
+		syscall.FILE_SHARE_READ, nil, syscall.OPEN_EXISTING, syscall.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: name, Err: err}
+	}
+	return os.NewFile(uintptr(h), name), nil
+}
+
 // runIO 在独立 OS 线程上执行阻塞 I/O：线程被 goroutine 锁定，
 // 看门狗在 ctx 取消或单次超时后调用 CancelSynchronousIo 中断该线程上的阻塞调用。
 func runIO(ctx context.Context, op func() error) error {

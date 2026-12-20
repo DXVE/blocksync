@@ -18,3 +18,7 @@ func runIO(ctx context.Context, op func() error) error {
 func openPlatformFile(name string, flag int, perm os.FileMode, sequential bool) (*os.File, error) {
 	return os.OpenFile(name, flag, perm)
 }
+
+func openPlatformFileLocked(name string, flag int, perm os.FileMode) (*os.File, error) {
+	return os.OpenFile(name, flag, perm)
+}

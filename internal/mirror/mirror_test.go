@@ -125,11 +125,11 @@ func TestFirstSyncCopiesEverything(t *testing.T) {
 	equalTrees(t, src, dst)
 }
 
-// 源端每轮整份读取以重算哈希，这是"哈希只来自本次读取"的代价；
-// 关键是内容一致时一个字节都不写。
+// 内容一致时一个字节都不写；文件系统提供变更凭据且两侧均未变时不再读盘。
 func TestSecondSyncWritesNothing(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
-	write(t, filepath.Join(src, "a.vmdk"), rnd(300*1024, 2))
+	p := filepath.Join(src, "a.vmdk")
+	write(t, p, rnd(300*1024, 2))
 	run(t, src, dst, false)
 
 	rep := run(t, src, dst, false)
@@ -139,8 +139,12 @@ func TestSecondSyncWritesNothing(t *testing.T) {
 	if rep.BytesWritten != 0 {
 		t.Fatalf("无变化时不应写入，实际 %d", rep.BytesWritten)
 	}
-	if rep.BytesRead == 0 {
-		t.Fatal("内容一致时不应读取任何数据")
+	if scan.QueryChangeStamp(context.Background(), p).Valid {
+		if rep.BytesRead != 0 {
+			t.Fatalf("有变更凭据时无变化同步不应读取任何数据，实际 %d", rep.BytesRead)
+		}
+	} else if rep.BytesRead == 0 {
+		t.Fatal("无变更凭据时应整份读取两侧内容")
 	}
 }
 
@@ -642,7 +646,7 @@ func TestEmptyFileNoCalcLine(t *testing.T) {
 	}
 }
 
-// 汇总的读取量要包含区间复制与写入后校验的读回。
+// 有变更凭据时只读变化的源文件，写入区间与写后校验均只针对该区间。
 func TestBytesReadIncludesRangesAndVerify(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
 	p := filepath.Join(src, "a.vmdk")
@@ -665,11 +669,16 @@ func TestBytesReadIncludesRangesAndVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep.BytesRead < 2*uint64(len(mod)) {
-		t.Fatalf("读取应计入源扫描、区间复制与校验复读，实际 %d 字节", rep.BytesRead)
+	if scan.QueryChangeStamp(context.Background(), p).Valid {
+		want := uint64(len(mod)) + 2*uint64(tSB)
+		if rep.BytesRead != want {
+			t.Fatalf("读取应只包含源扫描、区间读取与区间校验，期望 %d，实际 %d", want, rep.BytesRead)
+		}
+	} else if rep.BytesRead < 2*uint64(len(mod)) {
+		t.Fatalf("无变更凭据时应整份读取并整份校验，实际 %d 字节", rep.BytesRead)
 	}
 	if rep.BytesWritten > 2*uint64(tSB) {
-		t.Fatalf("写入量应接近一个细块，实际 %d", rep.BytesWritten)
+		t.Fatalf("写入量应接近一个细块，实际 %d 字节", rep.BytesWritten)
 	}
 }
 

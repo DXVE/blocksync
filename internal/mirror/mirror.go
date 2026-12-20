@@ -1,5 +1,5 @@
-// 目录到目录的增量镜像：两侧每轮整份读取、当场重算哈希，只写变化的区间；
-// 输出侧索引只服务 verify/repair 自检，不参与比对。
+// 目录到目录的增量镜像：有文件系统变更凭据支撑时跳过未变侧读取、
+// 复用已校验索引并只校验写入区间，否则退回两侧整份读取与整份校验。
 package mirror
 
 import (
@@ -12,7 +12,6 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
-	"sync"
 	"time"
 
 	"blocksync/internal/index"
@@ -236,6 +235,7 @@ func runSync(o Options) (*Report, error) {
 	}
 
 	dstStore := index.NewStore(state.Dir(o.Target))
+	verStore := newVerifiedStore(state.Dir(o.Target))
 
 	srcFiles, skipped, err := scan.WalkStats(o.Ctx, o.Source, o.Excludes)
 	if err != nil {
@@ -302,40 +302,40 @@ func runSync(o Options) (*Report, error) {
 	} else {
 		fmt.Fprintln(out, "同步任务开始…")
 	}
-	// pending 是校验上一文件期间后台预读的下一个源文件结果
-	var pending *sourceScan
-	defer func() {
-		if pending != nil {
-			pending.cancel()
-			pending.wait()
-		}
-	}()
 	for i, f := range srcFiles {
 		if o.Ctx.Err() != nil {
 			return nil, o.Ctx.Err()
-		}
-		var prefetch *sourceScan
-		if pending != nil {
-			if pending.rel == f.Rel {
-				prefetch = pending
-			} else {
-				pending.cancel()
-				pending.wait()
-			}
-			pending = nil
 		}
 		rep.FilesScanned++
 		absSrcFile := filepath.Join(o.Source, filepath.FromSlash(f.Rel))
 		absDstFile := filepath.Join(o.Target, filepath.FromSlash(f.Rel))
 
 		dstEntry, dstExists := dstMap[scan.PathKey(f.Rel)]
-		// 已存索引只在这里读一次，用于判断重扫结果是否需要写回（自愈过期索引），
-		// 不参与区间计算。
 		var storedIdx *index.File
 		if dstExists {
 			if idx, err := dstStore.Load(f.Rel); err == nil {
 				storedIdx = idx
 			}
+		}
+		var state *verifiedState
+		if dstExists {
+			if st, err := verStore.Load(f.Rel); err == nil {
+				state = st
+			}
+		}
+		srcStamp := scan.QueryChangeStamp(o.Ctx, absSrcFile)
+		dstStamp := scan.ChangeStamp{}
+		if dstExists {
+			dstStamp = scan.QueryChangeStamp(o.Ctx, absDstFile)
+		}
+		srcUnchanged := state != nil && state.srcProof(storedIdx, srcStamp, o.LB, o.SB)
+		dstUnchanged := dstExists && state != nil && state.dstProof(storedIdx, dstStamp, o.LB, o.SB)
+
+		// 两侧都已证明自上次校验后未变：不读内容、不重写索引，直接报告无变化。
+		if dstExists && srcUnchanged && dstUnchanged {
+			fmt.Fprintf(out, "[%d/%d] 无变化  %s\n", i+1, total, f.Rel)
+			markDone(i+1, f.Rel)
+			continue
 		}
 
 		// 整文件读取开始前先出一行：大文件要读几分钟，否则界面只有开始提示。
@@ -352,58 +352,77 @@ func runSync(o Options) (*Report, error) {
 			fmt.Fprintf(out, "[%d/%d] %s  %s  %s\n", i+1, total, marker, f.Rel, scan.FormatSize(uint64(readSize)))
 		}
 
-		// 两侧每轮都按真实字节重扫；源与目标在不同磁盘时并行读取，缩短总耗时。
 		var (
-			srcRes *scan.Result
-			dstIdx *index.File
+			srcIdx        *index.File
+			dstIdx        *index.File
+			srcTruthStamp scan.ChangeStamp
+			dstTruthStamp scan.ChangeStamp
+			copied        bool
 		)
-		if !dstExists && !o.DryRun {
-			// 目标缺失：这一遍读取同时算哈希并复制，不单独预扫源文件。
-		} else if prefetch != nil {
-			// 上一文件校验时已开始预读本文件的源，这里同时读目标。
-			if dstExists {
-				dres, err := scan.ScanFull(o.Ctx, absDstFile, o.LB, o.SB, wDst)
+		if !dstExists {
+			if o.DryRun {
+				// dry-run 且目标缺失：只扫描源文件。
+				sres, st, err := scanStamped(o.Ctx, absSrcFile, o.LB, o.SB, wSrc)
 				if err != nil {
-					prefetch.cancel()
-					prefetch.wait()
+					if o.Ctx.Err() != nil {
+						return nil, o.Ctx.Err()
+					}
+					return nil, fmt.Errorf("比对 %s 失败: %w", f.Rel, err)
+				}
+				srcIdx = sres.New
+				srcTruthStamp = st
+				rep.BytesRead += sres.ScannedBytes
+			}
+		} else {
+			switch {
+			case srcUnchanged:
+				// 源侧未变：已存索引就是当前源内容，只重扫目标。
+				srcIdx = storedIdx
+				srcTruthStamp = srcStamp
+				dres, st, err := scanStamped(o.Ctx, absDstFile, o.LB, o.SB, wDst)
+				if err != nil {
+					if o.Ctx.Err() != nil {
+						return nil, o.Ctx.Err()
+					}
 					return nil, fmt.Errorf("读取目标文件 %s 失败: %w", f.Rel, err)
 				}
 				dstIdx = dres.New
+				dstTruthStamp = st
 				rep.BytesRead += dres.ScannedBytes
-			}
-			sres, serr := prefetch.wait()
-			if serr != nil {
-				if o.Ctx.Err() != nil {
-					return nil, o.Ctx.Err()
+			case dstUnchanged:
+				// 目标侧未变：已存索引就是当前目标内容，只重扫源。
+				dstIdx = storedIdx
+				dstTruthStamp = dstStamp
+				sres, st, err := scanStamped(o.Ctx, absSrcFile, o.LB, o.SB, wSrc)
+				if err != nil {
+					if o.Ctx.Err() != nil {
+						return nil, o.Ctx.Err()
+					}
+					return nil, fmt.Errorf("比对 %s 失败: %w", f.Rel, err)
 				}
-				return nil, fmt.Errorf("比对 %s 失败: %w", f.Rel, serr)
+				srcIdx = sres.New
+				srcTruthStamp = st
+				rep.BytesRead += sres.ScannedBytes
+			default:
+				sres, dres, ss, ds, err := scanPairStamped(o.Ctx, f.Rel, absSrcFile, absDstFile, o.LB, o.SB, wSrc, wDst)
+				if err != nil {
+					if o.Ctx.Err() != nil {
+						return nil, o.Ctx.Err()
+					}
+					return nil, err
+				}
+				srcIdx = sres.New
+				dstIdx = dres.New
+				srcTruthStamp = ss
+				dstTruthStamp = ds
+				rep.BytesRead += sres.ScannedBytes + dres.ScannedBytes
 			}
-			srcRes = sres
-			rep.BytesRead += sres.ScannedBytes
-		} else if dstExists {
-			sres, dres, err := scanPair(o.Ctx, f.Rel, absSrcFile, absDstFile, o.LB, o.SB, wSrc, wDst)
-			if err != nil {
-				return nil, err
-			}
-			srcRes = sres
-			dstIdx = dres.New
-			rep.BytesRead += sres.ScannedBytes + dres.ScannedBytes
-		} else {
-			// dry-run 且目标缺失：只扫描源文件。
-			sres, err := scan.ScanFull(o.Ctx, absSrcFile, o.LB, o.SB, wSrc)
-			if err != nil {
-				return nil, fmt.Errorf("比对 %s 失败: %w", f.Rel, err)
-			}
-			srcRes = sres
-			rep.BytesRead += sres.ScannedBytes
 		}
 
-		copied := false
 		var (
 			ranges []scan.Range
 			newIdx *index.File
 		)
-		// 源端每轮整份读取：区间与哈希只来自本次读取，不使用任何历史索引。
 		if !dstExists && !o.DryRun {
 			// 目标缺失：一遍读取同时算哈希并复制，避免读两遍源文件。
 			if err := o.guardWriteTarget(absDstFile, srcRoot, dstRoot); err != nil {
@@ -412,16 +431,26 @@ func runSync(o Options) (*Report, error) {
 			if err := ensureDistinct(absSrcFile, absDstFile); err != nil {
 				return nil, err
 			}
+			srcBefore := scan.QueryChangeStamp(o.Ctx, absSrcFile)
 			nf, err := scan.CopyFull(o.Ctx, absSrcFile, absDstFile, o.LB, o.SB)
 			if err != nil {
 				return nil, fmt.Errorf("写入 %s 失败%s: %w", f.Rel, o.protectHint(absDstFile), err)
+			}
+			srcAfter := scan.QueryChangeStamp(o.Ctx, absSrcFile)
+			if srcBefore.Valid && srcAfter.Valid {
+				if !srcBefore.Equal(srcAfter) {
+					return nil, fmt.Errorf("写入 %s 失败: 源文件在运行期间被改动", f.Rel)
+				}
+				srcTruthStamp = srcAfter
+			} else {
+				srcTruthStamp = scan.ChangeStamp{}
 			}
 			newIdx = nf
 			copied = true
 			rep.BytesRead += nf.Size
 		} else {
-			ranges = scan.Diff(srcRes.New, dstIdx)
-			newIdx = srcRes.New
+			ranges = scan.Diff(srcIdx, dstIdx)
+			newIdx = srcIdx
 		}
 
 		changedBytes := rangeBytes(ranges)
@@ -429,7 +458,7 @@ func runSync(o Options) (*Report, error) {
 			changedBytes = newIdx.Size
 		}
 		// 目标缺失或长度不同时，即使没有变化块也要写一次：覆盖空文件与截断到 0 的情况
-		needWrite := changedBytes > 0 || !dstExists || (dstIdx != nil && dstIdx.Size != uint64(f.Size))
+		needWrite := changedBytes > 0 || !dstExists || (dstIdx != nil && dstIdx.Size != newIdx.Size)
 
 		// 结果只有新增、更新、删除三类；变短与清空并入更新，用说明区分
 		status, detail := "无变化", ""
@@ -437,13 +466,13 @@ func runSync(o Options) (*Report, error) {
 			rep.FilesChanged++
 			if !dstExists {
 				status = "新增"
-				detail = scan.FormatSize(uint64(f.Size))
+				detail = scan.FormatSize(newIdx.Size)
 			} else {
 				status = "更新"
 				if changedBytes > 0 {
-					detail = fmt.Sprintf("变化 %s / 共 %s", scan.FormatSize(changedBytes), scan.FormatSize(uint64(f.Size)))
+					detail = fmt.Sprintf("变化 %s / 共 %s", scan.FormatSize(changedBytes), scan.FormatSize(newIdx.Size))
 				} else {
-					detail = "截断到 " + scan.FormatSize(uint64(f.Size))
+					detail = "截断到 " + scan.FormatSize(newIdx.Size)
 				}
 			}
 		}
@@ -456,11 +485,29 @@ func runSync(o Options) (*Report, error) {
 		line.WriteString("\n")
 		fmt.Fprint(out, line.String())
 
+		var dstVerifiedStamp scan.ChangeStamp
 		if needWrite {
 			rep.BytesWritten += changedBytes
 			if !o.DryRun {
-				var srcTruth *index.File
-				if !copied {
+				if copied {
+					// 新增文件已整份写入，复读整份目标校验并记录目标凭据。
+					fmt.Fprintf(out, "[%d/%d] %s  %s  %s\n", i+1, total, VerifyMarker, f.Rel, scan.FormatSize(newIdx.Size))
+					got, vst, err := scanStamped(o.Ctx, absDstFile, o.LB, o.SB, wDst)
+					if err != nil {
+						if o.Ctx.Err() != nil {
+							return nil, o.Ctx.Err()
+						}
+						return nil, fmt.Errorf("校验 %s 失败: %w", f.Rel, err)
+					}
+					rep.BytesRead += got.ScannedBytes
+					if !got.New.EqualContent(newIdx) {
+						return nil, fmt.Errorf("校验失败：%s 写入后内容与源文件不一致", f.Rel)
+					}
+					dstVerifiedStamp = vst
+					if !sourceStampMatches(o.Ctx, absSrcFile, srcTruthStamp) {
+						return nil, fmt.Errorf("写入 %s 失败: 源文件在运行期间被改动", f.Rel)
+					}
+				} else {
 					if err := o.guardWriteTarget(absDstFile, srcRoot, dstRoot); err != nil {
 						return nil, err
 					}
@@ -472,37 +519,76 @@ func runSync(o Options) (*Report, error) {
 					if err := ensureSourceUnchanged(absSrcFile, f); err != nil {
 						return nil, fmt.Errorf("写入 %s 前复核失败: %w", f.Rel, err)
 					}
-					// 区间写入只覆盖变化块，其余字节沿用目标现状；目标如果在扫描后
-					// 被改动过，沿用下来的就不再是索引描述的内容，必须中止重来。
-					// 复核放在 copyRanges 打开目标句柄之后，避免检查与写入之间被替换。
-					if err := copyRanges(o.Ctx, absSrcFile, absDstFile, ranges, int64(newIdx.Size), f.MtimeNano, dstIdx); err != nil {
-						return nil, fmt.Errorf("写入 %s 失败%s: %w", f.Rel, o.protectHint(absDstFile), err)
+					if !sourceStampMatches(o.Ctx, absSrcFile, srcTruthStamp) {
+						return nil, fmt.Errorf("写入 %s 前复核失败: 源文件在运行期间被改动", f.Rel)
 					}
-					rep.BytesRead += changedBytes
-				}
-				// 校验当前文件要整份复读目标盘；同时开始预读下一个文件的源，
-				// 让本地盘的源读取与目标盘的回读并行，校验字节不变。
-				if i+1 < len(srcFiles) {
-					next := srcFiles[i+1]
-					if _, ok := dstMap[scan.PathKey(next.Rel)]; ok {
-						pending = startSourceScan(o.Ctx, next, o.Source, o.LB, o.SB, wSrc)
+					written := false
+					// 目标未变有凭据支撑时，用排他写句柄锁住目标到校验结束，只复读实际写入区间。
+					if dstTruthStamp.Valid && dstIdx != nil {
+						df, openErr := scan.OpenFileWriteLocked(o.Ctx, absDstFile)
+						if openErr == nil {
+							cur := df.ChangeStamp()
+							if !cur.Valid {
+								df.Close()
+							} else if !cur.Equal(dstTruthStamp) {
+								df.Close()
+								return nil, fmt.Errorf("写入 %s 失败: 目标文件在扫描后被改动，为避免写出新旧混杂的内容已停止，请重新执行", f.Rel)
+							} else {
+								if err := copyRangesViaHandle(o.Ctx, absSrcFile, df, ranges, int64(newIdx.Size), f.MtimeNano); err != nil {
+									df.Close()
+									return nil, fmt.Errorf("写入 %s 失败%s: %w", f.Rel, o.protectHint(absDstFile), err)
+								}
+								rep.BytesRead += changedBytes
+								fmt.Fprintf(out, "[%d/%d] %s  %s  %s\n", i+1, total, VerifyMarker, f.Rel, scan.FormatSize(newIdx.Size))
+								n, verr := df.VerifyRanges(newIdx, ranges)
+								rep.BytesRead += n
+								if verr != nil {
+									df.Close()
+									return nil, fmt.Errorf("校验失败：%s 写入后内容与源文件不一致: %w", f.Rel, verr)
+								}
+								st, serr := df.Stat()
+								if serr != nil {
+									df.Close()
+									return nil, fmt.Errorf("校验 %s 失败: %w", f.Rel, serr)
+								}
+								if uint64(st.Size()) != newIdx.Size {
+									df.Close()
+									return nil, fmt.Errorf("校验失败：%s 写入后长度与源文件不一致", f.Rel)
+								}
+								finalStamp := df.ChangeStamp()
+								if cerr := df.Close(); cerr != nil {
+									return nil, fmt.Errorf("校验 %s 失败: %w", f.Rel, cerr)
+								}
+								if finalStamp.Valid && finalStamp.Size == newIdx.Size {
+									dstVerifiedStamp = finalStamp
+								}
+								written = true
+							}
+						}
 					}
-				}
-				// 写后一律复读校验：落盘的内容必须等于源文件的真实内容。
-				// 这是唯一能确认「写下去的字节就是源文件的字节」的检查，不做开关。
-				// 整份重读目标可能持续数分钟，先出一行说明当前动作。
-				// 带 [i/N] 与结果行同号：界面就地替换同一行显示「校验」，完成行再替换回来。
-				fmt.Fprintf(out, "[%d/%d] %s  %s  %s\n", i+1, total, VerifyMarker, f.Rel, scan.FormatSize(uint64(newIdx.Size)))
-				got, err := scan.ScanFull(o.Ctx, absDstFile, o.LB, o.SB, wDst)
-				if err != nil {
-					return nil, fmt.Errorf("校验 %s 失败: %w", f.Rel, err)
-				}
-				rep.BytesRead += got.ScannedBytes
-				// 校验基准是本轮实际读到的源内容（ScanDiff 已整份读过源），
-				// 与目标侧读回结果比较，不再重复读一遍源文件。
-				srcTruth = newIdx
-				if !got.New.EqualContent(srcTruth) {
-					return nil, fmt.Errorf("校验失败：%s 写入后内容与源文件不一致", f.Rel)
+					if !written {
+						// 无完整目标凭据或无法排他打开：沿用整份复读校验。
+						if err := copyRanges(o.Ctx, absSrcFile, absDstFile, ranges, int64(newIdx.Size), f.MtimeNano, dstIdx); err != nil {
+							return nil, fmt.Errorf("写入 %s 失败%s: %w", f.Rel, o.protectHint(absDstFile), err)
+						}
+						rep.BytesRead += changedBytes
+						fmt.Fprintf(out, "[%d/%d] %s  %s  %s\n", i+1, total, VerifyMarker, f.Rel, scan.FormatSize(newIdx.Size))
+						got, vst, err := scanStamped(o.Ctx, absDstFile, o.LB, o.SB, wDst)
+						if err != nil {
+							if o.Ctx.Err() != nil {
+								return nil, o.Ctx.Err()
+							}
+							return nil, fmt.Errorf("校验 %s 失败: %w", f.Rel, err)
+						}
+						rep.BytesRead += got.ScannedBytes
+						if !got.New.EqualContent(newIdx) {
+							return nil, fmt.Errorf("校验失败：%s 写入后内容与源文件不一致", f.Rel)
+						}
+						dstVerifiedStamp = vst
+					}
+					if !sourceStampMatches(o.Ctx, absSrcFile, srcTruthStamp) {
+						return nil, fmt.Errorf("写入 %s 失败: 源文件在运行期间被改动", f.Rel)
+					}
 				}
 			}
 		}
@@ -511,16 +597,39 @@ func runSync(o Options) (*Report, error) {
 			continue
 		}
 
-		// 索引只服务 verify/repair 的自检，比对已不再依赖它：真正写入时落盘本轮内容；
-		// 无写入但输出侧索引与磁盘现状不符（被外部改动、缺失或损坏）时借这次重扫自愈。
+		// 索引只服务 verify/repair 的自检：写入时落盘本轮内容；无写入但索引缺失、
+		// 损坏或过期时借本次真实重扫结果自愈。
 		if needWrite || !storedIdx.EqualContent(dstIdx) {
 			dstMtime := f.MtimeNano
 			if st, err := os.Stat(absDstFile); err == nil {
 				dstMtime = st.ModTime().UnixNano()
+			} else if dstVerifiedStamp.Valid {
+				dstMtime = dstVerifiedStamp.MtimeNano
 			}
 			if err := saveIndex(dstStore, f.Rel, newIdx, dstMtime); err != nil {
 				return nil, err
 			}
+		}
+		// 只有两侧凭据都可用、且内容已确认一致时才落盘证明；任何一项缺失都清除旧状态。
+		dstStateStamp := dstTruthStamp
+		if needWrite {
+			dstStateStamp = dstVerifiedStamp
+		}
+		stateOK := srcTruthStamp.Valid && dstStateStamp.Valid && newIdx != nil &&
+			(needWrite || (dstIdx != nil && newIdx.EqualContent(dstIdx)))
+		if stateOK {
+			vs := &verifiedState{
+				LB:     uint32(o.LB),
+				SB:     uint32(o.SB),
+				Digest: newIdx.ContentDigest(),
+				Src:    srcTruthStamp,
+				Dst:    dstStateStamp,
+			}
+			if err := verStore.Save(f.Rel, vs); err != nil {
+				return nil, err
+			}
+		} else {
+			_ = verStore.Delete(f.Rel)
 		}
 		markDone(i+1, f.Rel)
 	}
@@ -554,14 +663,22 @@ func runSync(o Options) (*Report, error) {
 		if err := dstStore.Delete(f.Rel); err != nil {
 			return nil, fmt.Errorf("清理 %s 的索引失败: %w", f.Rel, err)
 		}
+		_ = verStore.Delete(f.Rel)
 		markDone(idx, f.Rel)
 	}
-	// 目标索引收缩到源文件集合，避免残留条目
+	// 目标索引与已验证状态收缩到源文件集合，避免残留条目
 	if !o.DryRun {
 		if list, err := dstStore.List(); err == nil {
 			for _, rel := range list {
 				if !inSrc[scan.PathKey(rel)] {
 					_ = dstStore.Delete(rel)
+				}
+			}
+		}
+		if list, err := verStore.List(); err == nil {
+			for _, rel := range list {
+				if !inSrc[scan.PathKey(rel)] {
+					_ = verStore.Delete(rel)
 				}
 			}
 		}
@@ -911,6 +1028,32 @@ func copyRanges(ctx context.Context, srcPath, dstPath string, ranges []scan.Rang
 			return fmt.Errorf("目标文件在扫描后被改动，为避免写出新旧混杂的内容已停止，请重新执行")
 		}
 	}
+	if err := copyRangesBody(cctx, sf, df, ranges, size, mtimeNano); err != nil {
+		df.Close()
+		return err
+	}
+	return df.Close()
+}
+
+// copyRangesViaHandle 使用调用方已打开并锁定的目标句柄写入区间，句柄由调用方关闭。
+func copyRangesViaHandle(ctx context.Context, srcPath string, df *scan.File, ranges []scan.Range, size int64, mtimeNano int64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sf, err := scan.OpenFile(cctx, srcPath, os.O_RDONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer sf.Close()
+	return copyRangesBody(cctx, sf, df, ranges, size, mtimeNano)
+}
+
+// copyRangesBody 执行区间读取、写入、截断、落盘与还原修改时间，不负责关闭句柄。
+func copyRangesBody(parent context.Context, sf, df *scan.File, ranges []scan.Range, size int64, mtimeNano int64) error {
+	cctx, cancel := context.WithCancel(parent)
+	defer cancel()
 	var total uint64
 	for _, r := range ranges {
 		total += r.Len
@@ -929,11 +1072,9 @@ func copyRanges(ctx context.Context, srcPath, dstPath string, ranges []scan.Rang
 					}
 					off := int64(r.Off + done)
 					if _, err := sf.ReadAt(buf[:n], off); err != nil {
-						df.Close()
 						return fmt.Errorf("读取源文件偏移 %d 失败（文件可能被截短）: %w", off, err)
 					}
 					if _, err := df.WriteAt(buf[:n], off); err != nil {
-						df.Close()
 						return err
 					}
 					done += n
@@ -1010,95 +1151,22 @@ func copyRanges(ctx context.Context, srcPath, dstPath string, ranges []scan.Rang
 			break
 		}
 		if writeErr != nil {
-			df.Close()
 			return writeErr
 		}
 		if readErr != nil {
-			df.Close()
 			return readErr
 		}
 	}
 	if err := df.Truncate(size); err != nil {
-		df.Close()
 		return err
 	}
 	if err := df.Sync(); err != nil {
-		df.Close()
-		return err
-	}
-	if err := df.Close(); err != nil {
 		return err
 	}
 	if mtimeNano != 0 {
-		t := time.Unix(0, mtimeNano)
-		_ = os.Chtimes(dstPath, t, t)
+		if err := df.SetModTime(time.Unix(0, mtimeNano)); err != nil {
+			return err
+		}
 	}
 	return nil
-}
-
-// scanPair 同时读取源与目标并分别计算哈希，让源盘与目标盘的读取重叠；任一侧失败即取消另一侧。
-func scanPair(ctx context.Context, rel, absSrc, absDst string, lb, sb int64, wSrc, wDst int) (srcRes, dstRes *scan.Result, err error) {
-	cctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var (
-		wg       sync.WaitGroup
-		once     sync.Once
-		firstErr error
-	)
-	fail := func(e error) {
-		once.Do(func() {
-			firstErr = e
-			cancel()
-		})
-	}
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		r, e := scan.ScanFull(cctx, absDst, lb, sb, wDst)
-		if e != nil {
-			fail(fmt.Errorf("读取目标文件 %s 失败: %w", rel, e))
-			return
-		}
-		dstRes = r
-	}()
-	go func() {
-		defer wg.Done()
-		r, e := scan.ScanFull(cctx, absSrc, lb, sb, wSrc)
-		if e != nil {
-			fail(fmt.Errorf("比对 %s 失败: %w", rel, e))
-			return
-		}
-		srcRes = r
-	}()
-	wg.Wait()
-	if firstErr != nil {
-		return nil, nil, firstErr
-	}
-	return srcRes, dstRes, nil
-}
-
-// sourceScan 是后台预读下一个文件源端的结果；wait 等待完成，cancel 立即中止。
-type sourceScan struct {
-	rel    string
-	done   chan struct{}
-	res    *scan.Result
-	err    error
-	cancel context.CancelFunc
-}
-
-func startSourceScan(parent context.Context, e scan.Entry, root string, lb, sb int64, workers int) *sourceScan {
-	ctx, cancel := context.WithCancel(parent)
-	p := &sourceScan{rel: e.Rel, done: make(chan struct{}), cancel: cancel}
-	abs := filepath.Join(root, filepath.FromSlash(e.Rel))
-	go func() {
-		defer close(p.done)
-		defer cancel()
-		p.res, p.err = scan.ScanFull(ctx, abs, lb, sb, workers)
-	}()
-	return p
-}
-
-func (p *sourceScan) wait() (*scan.Result, error) {
-	<-p.done
-	return p.res, p.err
 }

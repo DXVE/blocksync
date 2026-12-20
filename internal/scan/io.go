@@ -18,8 +18,9 @@ var ioTimeout = 60 * time.Second
 
 // File 是带超时与取消的文件句柄，方法语义与 os.File 对应。
 type File struct {
-	f   *os.File
-	ctx context.Context
+	f    *os.File
+	ctx  context.Context
+	name string
 }
 
 var bufferPool sync.Pool
@@ -52,6 +53,22 @@ func OpenFileSequential(ctx context.Context, name string, flag int, perm os.File
 	return openFile(ctx, name, flag, perm, true)
 }
 
+// OpenFileWriteLocked 以读写方式打开文件，并阻止其他进程在句柄持有期间写入或删除；
+// 用于在写入与校验期间证明目标内容未变。平台不支持排他打开时退化为普通打开。
+func OpenFileWriteLocked(ctx context.Context, name string) (*File, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f, err := openPlatformFileLocked(name, os.O_RDWR, 0)
+	if err != nil {
+		return nil, err
+	}
+	return &File{f: f, ctx: ctx, name: name}, nil
+}
+
 func openFile(ctx context.Context, name string, flag int, perm os.FileMode, sequential bool) (*File, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -63,7 +80,7 @@ func openFile(ctx context.Context, name string, flag int, perm os.FileMode, sequ
 	if err != nil {
 		return nil, err
 	}
-	return &File{f: f, ctx: ctx}, nil
+	return &File{f: f, ctx: ctx, name: name}, nil
 }
 
 // ReadAt 从偏移 off 读取 len(p) 字节；被取消或超时中断时返回 ctx 错误或 ErrIOStalled。
