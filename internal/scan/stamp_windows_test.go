@@ -91,3 +91,61 @@ func TestChangeStampDetectsReplacement(t *testing.T) {
 		t.Fatalf("替换文件对象后凭据必须变化：before=%+v after=%+v", before, after)
 	}
 }
+
+// 自身以排他写句柄写完并关闭后，凭据除 USN 因关闭记录推进外其余不变，
+// SealedAfterClose 应接受；关闭后又被外部改写改变了 ChangeTime 或 mtime 则拒绝。
+func TestSealedAfterCloseAcceptsOwnCloseRecord(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"a.bin", "长文件名测试中文名.bin"} {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("hello"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f, err := OpenFileWriteLocked(context.Background(), p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteAt([]byte("world"), 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		fixed := time.Date(2020, 1, 2, 3, 4, 5, 0, time.Local)
+		if err := f.SetModTime(fixed); err != nil {
+			t.Fatal(err)
+		}
+		before := f.ChangeStamp()
+		if !before.Valid {
+			f.Close()
+			t.Skip("当前文件系统不提供变更凭据")
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		after := QueryChangeStamp(context.Background(), p)
+		if !SealedAfterClose(before, after) {
+			t.Fatalf("自身关闭后的凭据应通过校验：before=%+v after=%+v", before, after)
+		}
+		// 关闭后被外部改写：修改时间变了必须拒绝。
+		if err := os.WriteFile(p, []byte("HELLO"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		external := QueryChangeStamp(context.Background(), p)
+		if SealedAfterClose(before, external) {
+			t.Fatalf("关闭后被外部改写应拒绝：before=%+v external=%+v", before, external)
+		}
+		// 等过系统时钟刻度后再做等长且还原 mtime 的改写，ChangeTime 必须拒绝。
+		time.Sleep(20 * time.Millisecond)
+		if err := os.WriteFile(p, []byte("WORLD"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, fixed, fixed); err != nil {
+			t.Fatal(err)
+		}
+		rewritten := QueryChangeStamp(context.Background(), p)
+		if SealedAfterClose(before, rewritten) {
+			t.Fatalf("关闭后被外部等长改写并还原 mtime 应拒绝：before=%+v rewritten=%+v", before, rewritten)
+		}
+	}
+}

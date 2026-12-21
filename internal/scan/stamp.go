@@ -10,6 +10,9 @@ type ChangeStamp struct {
 	USN          uint64
 	Size         uint64
 	MtimeNano    int64
+	// CtimeNano 是 NTFS 的 ChangeTime（任何内容或元数据改动都会推进），
+	// 只用于关闭句柄后确认期间没有外部改动，不参与跨轮持久化与 Equal 比较。
+	CtimeNano int64
 }
 
 // Equal 判断两份凭据是否指向同一文件且内容与元数据都未变化。
@@ -24,4 +27,18 @@ func (s ChangeStamp) Equal(o ChangeStamp) bool {
 // SameFile 判断两份凭据是否仍指向同一个文件对象（卷与文件标识相同）。
 func (s ChangeStamp) SameFile(o ChangeStamp) bool {
 	return s.VolumeSerial == o.VolumeSerial && s.FileID == o.FileID
+}
+
+// SealedAfterClose 判断关闭句柄后的凭据 after 是否仍代表关闭前 before 指向的已校验内容：
+// 同一文件、长度、修改时间与 ChangeTime 均未变，且 USN 不回落。
+// 关闭句柄会追加一条关闭记录并推进 USN，其他文件写入也会在日志里留下间隔，
+// 因此不比较 USN 增量大小；内容或元数据的任何外部改动都会改变 ChangeTime 或 USN 方向。
+func SealedAfterClose(before, after ChangeStamp) bool {
+	if !before.Valid || !after.Valid || !after.SameFile(before) {
+		return false
+	}
+	if after.Size != before.Size || after.MtimeNano != before.MtimeNano || after.CtimeNano != before.CtimeNano {
+		return false
+	}
+	return after.USN >= before.USN
 }

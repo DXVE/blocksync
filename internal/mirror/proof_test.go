@@ -202,3 +202,25 @@ func TestOnlyTargetChangedStillReusesSourceIndex(t *testing.T) {
 		t.Fatalf("目标应被修复: err=%v", err)
 	}
 }
+
+// 增量写入后保存的证明必须对下一轮直接成立，下一轮不再整份重读目标。
+func TestIncrementalWriteKeepsProofForNextRun(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	data := rnd(200*1024, 851)
+	p := filepath.Join(src, "a.bin")
+	write(t, p, data)
+	run(t, src, dst, false)
+	if !scan.QueryChangeStamp(context.Background(), filepath.Join(dst, "a.bin")).Valid {
+		t.Skip("当前文件系统不提供变更凭据")
+	}
+	mod := append([]byte(nil), data...)
+	copy(mod[1000:1100], []byte("changed"))
+	write(t, p, mod)
+	if rep := run(t, src, dst, false); rep.FilesChanged != 1 || rep.BytesWritten == 0 {
+		t.Fatalf("应写入变化块，实际改动 %d、写入 %d", rep.FilesChanged, rep.BytesWritten)
+	}
+	next := run(t, src, dst, false)
+	if next.FilesChanged != 0 || next.BytesRead != 0 {
+		t.Fatalf("上一轮保存的证明应直接成立，下一轮不应读取：改动 %d，读取 %d", next.FilesChanged, next.BytesRead)
+	}
+}

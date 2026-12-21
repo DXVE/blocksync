@@ -36,8 +36,8 @@ const CalcMarker = "哈希计算"
 // 哈希在复制途中顺带算出，因此不称「哈希计算」，界面据此提示正在复制。
 const CopyMarker = "复制"
 
-// VerifyMarker 是写后复读校验行的状态词：写入结束后立刻重读整个目标文件，
-// 大文件这段可能持续数分钟且中间没有其他输出，界面据此提示正在校验。
+// VerifyMarker 是写后复读校验行的状态词：写入结束后复读校验目标文件，
+// 有目标凭据时只复读实际写入的区间，否则整份复读，界面据此提示正在校验。
 const VerifyMarker = "校验"
 
 // ResultPattern 匹配 sync 结束时的汇总行，供界面提取改动数量与读写量。
@@ -58,7 +58,7 @@ type Options struct {
 
 	// AllowMassDelete 允许一次删除超过安全上限的数量的文件。
 	AllowMassDelete bool
-	// Confirm 首次同步或需要删除时征求用户同意；为 nil 表示不询问。
+	// Confirm 写入前征求用户同意；为 nil 表示不询问。
 	Confirm func(Plan) (bool, error)
 	// ConfirmAlways 为真时每次真实写入前都要求确认，不再仅限首次/删除/输入为空。
 	// 命令行始终开启；dry-run 不写盘，不需要确认。
@@ -559,8 +559,13 @@ func runSync(o Options) (*Report, error) {
 								if cerr := df.Close(); cerr != nil {
 									return nil, fmt.Errorf("校验 %s 失败: %w", f.Rel, cerr)
 								}
-								if finalStamp.Valid && finalStamp.Size == newIdx.Size {
-									dstVerifiedStamp = finalStamp
+								// 关闭句柄时文件系统会追加一条关闭记录并推进 USN，
+								// 必须在关闭之后重新查询；只有长度、mtime、ChangeTime
+								// 均未变且 USN 未回落时，该凭据才仍代表刚校验过的内容。
+								after := scan.QueryChangeStamp(o.Ctx, absDstFile)
+								if after.Valid && after.Size == newIdx.Size &&
+									scan.SealedAfterClose(finalStamp, after) {
+									dstVerifiedStamp = after
 								}
 								written = true
 							}

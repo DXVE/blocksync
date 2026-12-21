@@ -14,7 +14,30 @@ const (
 	fileReadAttributes   = 0x00000080
 	// USN_RECORD_V2 固定部分为 60 字节，文件名紧随其后。
 	usnRecordFixedSize = 60
+	fileBasicInfoClass = 0
 )
+
+var procGetFileInformationByHandleEx = syscall.NewLazyDLL("kernel32.dll").NewProc("GetFileInformationByHandleEx")
+
+// fileBasicInfo 对应 FILE_BASIC_INFO，含 LastWriteTime 与 ChangeTime。
+type fileBasicInfo struct {
+	CreationTime   int64
+	LastAccessTime int64
+	LastWriteTime  int64
+	ChangeTime     int64
+	FileAttributes uint32
+}
+
+// changeTime 读取句柄的 ChangeTime（100 纳秒刻度）；失败时返回 0。
+func changeTime(h syscall.Handle) int64 {
+	var b fileBasicInfo
+	r, _, _ := procGetFileInformationByHandleEx.Call(uintptr(h), fileBasicInfoClass,
+		uintptr(unsafe.Pointer(&b)), unsafe.Sizeof(b))
+	if r == 0 {
+		return 0
+	}
+	return b.ChangeTime
+}
 
 // readFileUSNData FSCTL_READ_FILE_USN_DATA 的输入结构。
 type readFileUSNData struct {
@@ -72,6 +95,7 @@ func stampHandle(h syscall.Handle) ChangeStamp {
 		USN:          uint64(rec.USN),
 		Size:         size,
 		MtimeNano:    info.LastWriteTime.Nanoseconds(),
+		CtimeNano:    changeTime(h),
 	}
 }
 
