@@ -30,7 +30,7 @@ func TestCopyFullMatchesScanFull(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := CopyFull(context.Background(), src, dst, testLB, testSB)
+			got, err := CopyFull(context.Background(), src, dst, testLB, testSB, 2)
 			if err != nil {
 				t.Fatal(err)
 			}

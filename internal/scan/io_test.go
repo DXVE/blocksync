@@ -24,7 +24,7 @@ func TestScanContextCanceled(t *testing.T) {
 	if _, err := ScanDiff(ctx, p, testLB, testSB, nil, 2); !errors.Is(err, context.Canceled) {
 		t.Fatalf("ScanDiff 应返回 context.Canceled，得到 %v", err)
 	}
-	if _, err := CopyFull(ctx, p, filepath.Join(dir, "out.bin"), testLB, testSB); !errors.Is(err, context.Canceled) {
+	if _, err := CopyFull(ctx, p, filepath.Join(dir, "out.bin"), testLB, testSB, 2); !errors.Is(err, context.Canceled) {
 		t.Fatalf("CopyFull 应返回 context.Canceled，得到 %v", err)
 	}
 }

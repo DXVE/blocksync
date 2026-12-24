@@ -646,7 +646,7 @@ func TestEmptyFileNoCalcLine(t *testing.T) {
 	}
 }
 
-// 有变更凭据时只读变化的源文件，写入区间与写后校验均只针对该区间。
+// 有变更凭据时源文件只整份读一遍，变化区间直接写入并只在写后校验复读。
 func TestBytesReadIncludesRangesAndVerify(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
 	p := filepath.Join(src, "a.vmdk")
@@ -670,9 +670,9 @@ func TestBytesReadIncludesRangesAndVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 	if scan.QueryChangeStamp(context.Background(), p).Valid {
-		want := uint64(len(mod)) + 2*uint64(tSB)
+		want := uint64(len(mod)) + uint64(tSB)
 		if rep.BytesRead != want {
-			t.Fatalf("读取应只包含源扫描、区间读取与区间校验，期望 %d，实际 %d", want, rep.BytesRead)
+			t.Fatalf("读取应只包含源扫描与区间校验，期望 %d，实际 %d", want, rep.BytesRead)
 		}
 	} else if rep.BytesRead < 2*uint64(len(mod)) {
 		t.Fatalf("无变更凭据时应整份读取并整份校验，实际 %d 字节", rep.BytesRead)

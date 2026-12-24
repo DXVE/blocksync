@@ -4,6 +4,7 @@ package scan
 
 import (
 	"context"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -18,6 +19,10 @@ const (
 )
 
 var procGetFileInformationByHandleEx = syscall.NewLazyDLL("kernel32.dll").NewProc("GetFileInformationByHandleEx")
+
+var usnRecordPool = sync.Pool{
+	New: func() any { return make([]uint64, 512) },
+}
 
 // fileBasicInfo 对应 FILE_BASIC_INFO，含 LastWriteTime 与 ChangeTime。
 type fileBasicInfo struct {
@@ -71,7 +76,8 @@ func stampHandle(h syscall.Handle) ChangeStamp {
 	fileID := uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow)
 
 	// FSCTL_READ_FILE_USN_DATA 是 METHOD_NEITHER，输出缓冲需按 8 字节对齐。
-	raw := make([]uint64, 512)
+	raw := usnRecordPool.Get().([]uint64)
+	defer usnRecordPool.Put(raw)
 	out := unsafe.Slice((*byte)(unsafe.Pointer(&raw[0])), len(raw)*8)
 	in := readFileUSNData{MinMajorVersion: 2, MaxMajorVersion: 2}
 	var ret uint32

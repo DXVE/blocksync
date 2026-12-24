@@ -32,6 +32,10 @@ func scanStamped(ctx context.Context, path string, lb, sb int64, workers int) (*
 
 // scanPairStamped 并发扫描源与目标，各自校验读取期间未变化并返回凭据。
 func scanPairStamped(ctx context.Context, rel, absSrc, absDst string, lb, sb int64, wSrc, wDst int) (srcRes, dstRes *scan.Result, srcStamp, dstStamp scan.ChangeStamp, err error) {
+	if wSrc == wDst && wSrc > 1 {
+		first := (wSrc + 1) / 2
+		wSrc, wDst = first, wSrc-first
+	}
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var (

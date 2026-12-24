@@ -224,3 +224,27 @@ func TestIncrementalWriteKeepsProofForNextRun(t *testing.T) {
 		t.Fatalf("上一轮保存的证明应直接成立，下一轮不应读取：改动 %d，读取 %d", next.FilesChanged, next.BytesRead)
 	}
 }
+
+// 仅源修改时间变化时，增量扫描不写目标；关闭探测句柄后的新凭据仍须可用于下一轮跳过。
+func TestMetadataOnlyChangeKeepsProofAfterScan(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	data := rnd(200*1024, 861)
+	p := filepath.Join(src, "a.bin")
+	write(t, p, data)
+	run(t, src, dst, false)
+	if !scan.QueryChangeStamp(context.Background(), filepath.Join(dst, "a.bin")).Valid {
+		t.Skip("当前文件系统不提供变更凭据")
+	}
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(p, future, future); err != nil {
+		t.Fatal(err)
+	}
+	rep := run(t, src, dst, false)
+	if rep.FilesChanged != 0 || rep.BytesWritten != 0 || rep.BytesRead != uint64(len(data)) {
+		t.Fatalf("仅元数据变化应只扫描源且不写目标：改动 %d、写入 %d、读取 %d", rep.FilesChanged, rep.BytesWritten, rep.BytesRead)
+	}
+	next := run(t, src, dst, false)
+	if next.FilesChanged != 0 || next.BytesRead != 0 {
+		t.Fatalf("关闭目标句柄后的证明应使下一轮直接跳过：改动 %d、读取 %d", next.FilesChanged, next.BytesRead)
+	}
+}

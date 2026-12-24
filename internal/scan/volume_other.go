@@ -2,10 +2,13 @@
 
 package scan
 
-// WorkersFor 在非 Windows 平台不区分介质类型，按显式值或 CPU 核数返回。
-func WorkersFor(path string, n int) int {
-	if n > 0 {
-		return n
+// ioConcurrencyFor 在非 Windows 平台不限顺序介质，在途读取数不超过四个。
+func ioConcurrencyFor(path string, workers int) int {
+	if workers <= 1 {
+		return 1
 	}
-	return Workers(0)
+	if workers > 4 {
+		return 4
+	}
+	return workers
 }

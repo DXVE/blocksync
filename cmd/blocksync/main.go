@@ -425,7 +425,7 @@ func cmdRepair(args []string) error {
 	if err != nil {
 		return fmt.Errorf("扫描目录失败: %w", err)
 	}
-	w := scan.WorkersFor(local, *workers)
+	w := scan.Workers(*workers)
 
 	var total uint64
 	for i, f := range files {
@@ -817,7 +817,7 @@ func verifyDir(local string, workers int, quiet bool) error {
 	if err != nil {
 		return fmt.Errorf("扫描目录失败: %w", err)
 	}
-	w := scan.WorkersFor(local, workers)
+	w := scan.Workers(workers)
 	disk := map[string]bool{}
 	bad := 0
 	for i, f := range files {

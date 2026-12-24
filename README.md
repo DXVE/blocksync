@@ -65,7 +65,7 @@ Windows 64 位单文件程序，不需要安装，也没有任何运行时依赖
 build.cmd
 ```
 
-产物写入 `dist\`，文件名带版本号：先编译 CLI，再把 CLI 嵌入 GUI（单文件形态）。版本号只定义在 `internal/version/version.go`，CLI 与 GUI 的自报版本和 dist 产物名都从这里读取。
+产物写入 `dist\`，本地构建文件名带版本号与本次构建时间戳：`BlockSync-CLI-<版本>-Build<时间戳>.exe`、`BlockSync-GUI-<版本>-Build<时间戳>.exe`；先编译 CLI，再把 CLI 嵌入 GUI（单文件形态）。版本号只定义在 `internal/version/version.go`，CLI 与 GUI 的自报版本和 dist 产物名都从这里读取；发版流水线仍输出不带时间戳的 `<版本>` 名称。
 
 自动化测试与本地演练：
 
@@ -79,6 +79,8 @@ powershell -ExecutionPolicy Bypass -File 模拟测试.ps1   :: 21 项全流程�
 ```bat
 dist\BlockSync-CLI-<版本>.exe sync "D:\data\project" "E:\backup\project"
 ```
+
+预编译发布版按上述文件名运行；本地 `build.cmd` 产物带 `-Build<时间戳>` 后缀，替换为本轮实际生成的文件名即可。
 
 首次执行完整复制，并在输出侧生成索引（`<目录>\.blocksync\` 子目录）；此后每次读取输入侧、比对内容，只写变化的块。反向同步交换两个参数即可；只比对、不写任何数据时加 `--dry-run`。
 

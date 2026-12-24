@@ -5,34 +5,52 @@ package scan
 import (
 	"encoding/binary"
 	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 )
 
 const (
-	driveRemovable            = 2
-	ioctlStorageQueryProperty = 0x002D1400
-	busTypeUsb                = 7
+	driveRemovable                   = 2
+	ioctlStorageQueryProperty        = 0x002D1400
+	storageDeviceProperty            = 0
+	storageDeviceSeekPenaltyProperty = 7
+	busTypeUsb                       = 7
 )
 
-// WorkersFor 返回访问 path 时的 I/O 并发数：显式指定的 n 原样采用，
-// 未指定且位于 USB/可移动卷时固定为 1，其余等于 CPU 核数。
-func WorkersFor(path string, n int) int {
-	if n > 0 {
-		return n
-	}
-	if isUSBOrRemovable(path) {
+var sequentialVolumeCache sync.Map
+
+// ioConcurrencyFor 返回读取 path 时的在途读请求数：顺序介质固定为一个，其余最多四个。
+func ioConcurrencyFor(path string, workers int) int {
+	if workers <= 1 {
 		return 1
 	}
-	return Workers(0)
+	if isSequentialVolume(path) {
+		return 1
+	}
+	if workers > 4 {
+		return 4
+	}
+	return workers
 }
 
-// isUSBOrRemovable 判断 path 所在卷是否可移动磁盘或 USB 总线设备。
-func isUSBOrRemovable(path string) bool {
+// isSequentialVolume 判断 path 所在卷是否为 USB、可移动或带寻道惩罚的顺序介质。
+func isSequentialVolume(path string) bool {
 	vol := filepath.VolumeName(path)
 	if vol == "" {
 		return false
 	}
+	key := strings.ToUpper(vol)
+	if v, ok := sequentialVolumeCache.Load(key); ok {
+		return v.(bool)
+	}
+	seq := querySequentialVolume(vol)
+	sequentialVolumeCache.Store(key, seq)
+	return seq
+}
+
+func querySequentialVolume(vol string) bool {
 	root, err := syscall.UTF16PtrFromString(vol + "\\")
 	if err != nil {
 		return false
@@ -49,13 +67,26 @@ func isUSBOrRemovable(path string) bool {
 		return false
 	}
 	defer syscall.CloseHandle(h)
-	var query [12]byte // STORAGE_PROPERTY_QUERY：StorageDeviceProperty=0，PropertyStandardQuery=0
+	if out, _ := queryVolumeProperty(h, storageDeviceProperty); len(out) >= 32 &&
+		binary.LittleEndian.Uint32(out[28:32]) == busTypeUsb {
+		return true
+	}
+	// DEVICE_SEEK_PENALTY_DESCRIPTOR 的 IncursSeekPenalty 位于偏移 8。
+	out, _ := queryVolumeProperty(h, storageDeviceSeekPenaltyProperty)
+	return len(out) >= 9 && out[8] != 0
+}
+
+func queryVolumeProperty(h syscall.Handle, prop uint32) ([]byte, uint32) {
+	var query [12]byte
+	binary.LittleEndian.PutUint32(query[:4], prop)
 	var out [1024]byte
 	var ret uint32
 	if err := syscall.DeviceIoControl(h, ioctlStorageQueryProperty,
 		&query[0], uint32(len(query)), &out[0], uint32(len(out)), &ret, nil); err != nil {
-		return false
+		return nil, 0
 	}
-	// STORAGE_DEVICE_DESCRIPTOR 偏移 28 为 BusType（DWORD），USB 总线值为 7
-	return ret >= 32 && binary.LittleEndian.Uint32(out[28:32]) == busTypeUsb
+	if ret > uint32(len(out)) {
+		ret = uint32(len(out))
+	}
+	return out[:ret], ret
 }

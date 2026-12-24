@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"blocksync/internal/index"
@@ -237,13 +238,9 @@ func runSync(o Options) (*Report, error) {
 	dstStore := index.NewStore(state.Dir(o.Target))
 	verStore := newVerifiedStore(state.Dir(o.Target))
 
-	srcFiles, skipped, err := scan.WalkStats(o.Ctx, o.Source, o.Excludes)
+	srcFiles, dstFiles, skipped, err := walkBoth(o.Ctx, o.Source, o.Target, o.Excludes)
 	if err != nil {
-		return nil, fmt.Errorf("扫描输入目录失败: %w", err)
-	}
-	dstFiles, err := scan.Walk(o.Ctx, o.Target, o.Excludes)
-	if err != nil {
-		return nil, fmt.Errorf("扫描输出目录失败: %w", err)
+		return nil, err
 	}
 
 	rep := &Report{Skipped: skipped}
@@ -267,8 +264,8 @@ func runSync(o Options) (*Report, error) {
 		}
 		dels = append(dels, f)
 	}
-	wSrc := scan.WorkersFor(o.Source, o.Workers)
-	wDst := scan.WorkersFor(o.Target, o.Workers)
+	wSrc := scan.Workers(o.Workers)
+	wDst := scan.Workers(o.Workers)
 
 	plan := buildPlan(o, srcFiles, dstMap, dels)
 	if !o.DryRun {
@@ -358,6 +355,8 @@ func runSync(o Options) (*Report, error) {
 			srcTruthStamp scan.ChangeStamp
 			dstTruthStamp scan.ChangeStamp
 			copied        bool
+			fused         *scan.UpdateResult
+			fusedHandle   *scan.File
 		)
 		if !dstExists {
 			if o.DryRun {
@@ -391,8 +390,55 @@ func runSync(o Options) (*Report, error) {
 				rep.BytesRead += dres.ScannedBytes
 			case dstUnchanged:
 				// 目标侧未变：已存索引就是当前目标内容，只重扫源。
+				// 目标证明成立时一边扫描源一边写变化区间，避免复制阶段重读源文件。
 				dstIdx = storedIdx
 				dstTruthStamp = dstStamp
+				if !o.DryRun && storedIdx != nil && dstTruthStamp.Valid {
+					if err := o.guardWriteTarget(absDstFile, srcRoot, dstRoot); err != nil {
+						return nil, err
+					}
+					if err := ensureDistinct(absSrcFile, absDstFile); err != nil {
+						return nil, err
+					}
+					if err := ensureSourceUnchanged(absSrcFile, f); err != nil {
+						return nil, fmt.Errorf("写入 %s 前复核失败: %w", f.Rel, err)
+					}
+					df, openErr := scan.OpenFileWriteLocked(o.Ctx, absDstFile)
+					if openErr == nil {
+						cur := df.ChangeStamp()
+						if !cur.Valid {
+							df.Close()
+							dstTruthStamp = scan.ChangeStamp{}
+						} else if !cur.Equal(dstTruthStamp) {
+							df.Close()
+							return nil, fmt.Errorf("写入 %s 失败: 目标文件在扫描后被改动，为避免写出新旧混杂的内容已停止，请重新执行", f.Rel)
+						} else {
+							srcBefore := scan.QueryChangeStamp(o.Ctx, absSrcFile)
+							res, copyErr := scan.CopyChanges(o.Ctx, absSrcFile, df, storedIdx, o.LB, o.SB, wSrc)
+							if copyErr != nil {
+								df.Close()
+								return nil, fmt.Errorf("写入 %s 失败%s: %w", f.Rel, o.protectHint(absDstFile), copyErr)
+							}
+							srcAfter := scan.QueryChangeStamp(o.Ctx, absSrcFile)
+							if srcBefore.Valid && srcAfter.Valid {
+								if !srcBefore.Equal(srcAfter) {
+									df.Close()
+									return nil, fmt.Errorf("写入 %s 失败: 源文件在运行期间被改动", f.Rel)
+								}
+								srcTruthStamp = srcAfter
+							} else {
+								srcTruthStamp = scan.ChangeStamp{}
+							}
+							fused = res
+							fusedHandle = df
+							srcIdx = res.New
+							rep.BytesRead += res.ScannedBytes
+						}
+					}
+				}
+				if fused != nil {
+					break
+				}
 				sres, st, err := scanStamped(o.Ctx, absSrcFile, o.LB, o.SB, wSrc)
 				if err != nil {
 					if o.Ctx.Err() != nil {
@@ -423,7 +469,10 @@ func runSync(o Options) (*Report, error) {
 			ranges []scan.Range
 			newIdx *index.File
 		)
-		if !dstExists && !o.DryRun {
+		if fused != nil {
+			ranges = fused.Ranges
+			newIdx = fused.New
+		} else if !dstExists && !o.DryRun {
 			// 目标缺失：一遍读取同时算哈希并复制，避免读两遍源文件。
 			if err := o.guardWriteTarget(absDstFile, srcRoot, dstRoot); err != nil {
 				return nil, err
@@ -432,7 +481,7 @@ func runSync(o Options) (*Report, error) {
 				return nil, err
 			}
 			srcBefore := scan.QueryChangeStamp(o.Ctx, absSrcFile)
-			nf, err := scan.CopyFull(o.Ctx, absSrcFile, absDstFile, o.LB, o.SB)
+			nf, err := scan.CopyFull(o.Ctx, absSrcFile, absDstFile, o.LB, o.SB, wSrc)
 			if err != nil {
 				return nil, fmt.Errorf("写入 %s 失败%s: %w", f.Rel, o.protectHint(absDstFile), err)
 			}
@@ -489,7 +538,38 @@ func runSync(o Options) (*Report, error) {
 		if needWrite {
 			rep.BytesWritten += changedBytes
 			if !o.DryRun {
-				if copied {
+				if fused != nil {
+					df := fusedHandle
+					fusedHandle = nil
+					fmt.Fprintf(out, "[%d/%d] %s  %s  %s\n", i+1, total, VerifyMarker, f.Rel, scan.FormatSize(newIdx.Size))
+					n, verr := df.VerifyRanges(newIdx, ranges, wDst)
+					rep.BytesRead += n
+					if verr != nil {
+						df.Close()
+						return nil, fmt.Errorf("校验失败：%s 写入后内容与源文件不一致: %w", f.Rel, verr)
+					}
+					st, serr := df.Stat()
+					if serr != nil {
+						df.Close()
+						return nil, fmt.Errorf("校验 %s 失败: %w", f.Rel, serr)
+					}
+					if uint64(st.Size()) != newIdx.Size {
+						df.Close()
+						return nil, fmt.Errorf("校验失败：%s 写入后长度与源文件不一致", f.Rel)
+					}
+					finalStamp := df.ChangeStamp()
+					if cerr := df.Close(); cerr != nil {
+						return nil, fmt.Errorf("校验 %s 失败: %w", f.Rel, cerr)
+					}
+					after := scan.QueryChangeStamp(o.Ctx, absDstFile)
+					if after.Valid && after.Size == newIdx.Size &&
+						scan.SealedAfterClose(finalStamp, after) {
+						dstVerifiedStamp = after
+					}
+					if !sourceStampMatches(o.Ctx, absSrcFile, srcTruthStamp) {
+						return nil, fmt.Errorf("写入 %s 失败: 源文件在运行期间被改动", f.Rel)
+					}
+				} else if copied {
 					// 新增文件已整份写入，复读整份目标校验并记录目标凭据。
 					fmt.Fprintf(out, "[%d/%d] %s  %s  %s\n", i+1, total, VerifyMarker, f.Rel, scan.FormatSize(newIdx.Size))
 					got, vst, err := scanStamped(o.Ctx, absDstFile, o.LB, o.SB, wDst)
@@ -540,7 +620,7 @@ func runSync(o Options) (*Report, error) {
 								}
 								rep.BytesRead += changedBytes
 								fmt.Fprintf(out, "[%d/%d] %s  %s  %s\n", i+1, total, VerifyMarker, f.Rel, scan.FormatSize(newIdx.Size))
-								n, verr := df.VerifyRanges(newIdx, ranges)
+								n, verr := df.VerifyRanges(newIdx, ranges, wDst)
 								rep.BytesRead += n
 								if verr != nil {
 									df.Close()
@@ -595,6 +675,19 @@ func runSync(o Options) (*Report, error) {
 						return nil, fmt.Errorf("写入 %s 失败: 源文件在运行期间被改动", f.Rel)
 					}
 				}
+			}
+		}
+		if fusedHandle != nil {
+			if cerr := fusedHandle.Close(); cerr != nil {
+				return nil, fmt.Errorf("校验 %s 失败: %w", f.Rel, cerr)
+			}
+			fusedHandle = nil
+			after := scan.QueryChangeStamp(o.Ctx, absDstFile)
+			if after.Valid && after.Size == newIdx.Size &&
+				scan.SealedAfterClose(dstTruthStamp, after) {
+				dstTruthStamp = after
+			} else {
+				dstTruthStamp = scan.ChangeStamp{}
 			}
 		}
 		if o.DryRun {
@@ -689,6 +782,29 @@ func runSync(o Options) (*Report, error) {
 		}
 	}
 	return rep, nil
+}
+
+// walkBoth 并发扫描输入与输出目录，分别返回文件清单与跳过项。
+func walkBoth(ctx context.Context, src, dst string, excludes []string) (srcFiles, dstFiles []scan.Entry, skipped []string, err error) {
+	var wg sync.WaitGroup
+	var srcErr, dstErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		srcFiles, skipped, srcErr = scan.WalkStats(ctx, src, excludes)
+	}()
+	go func() {
+		defer wg.Done()
+		dstFiles, dstErr = scan.Walk(ctx, dst, excludes)
+	}()
+	wg.Wait()
+	if srcErr != nil {
+		return nil, nil, nil, fmt.Errorf("扫描输入目录失败: %w", srcErr)
+	}
+	if dstErr != nil {
+		return nil, nil, nil, fmt.Errorf("扫描输出目录失败: %w", dstErr)
+	}
+	return srcFiles, dstFiles, skipped, nil
 }
 
 // trashDir 返回本轮运行的回收站目录：输出目录下 .blocksync/trash/<时间戳>。
@@ -1087,8 +1203,8 @@ func copyRangesBody(parent context.Context, sf, df *scan.File, ranges []scan.Ran
 			}
 		}
 	} else {
-		// 读源与写目标分成两个协程，双缓冲重叠读取与写入的等待时间。
-		const inflight = 2
+		// 读源与写目标分成两个协程，多缓冲提前读取以持续供给写入。
+		const inflight = 4
 		type chunk struct {
 			off int64
 			buf []byte

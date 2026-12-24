@@ -11,7 +11,7 @@ param(
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch { }
 
-# build.cmd 产物带版本号，发版流水线里是不带版本号的：取 dist 下最新的 CLI
+# build.cmd 产物带版本号与构建时间戳，发版流水线里是不带版本号的：取 dist 下最新的 CLI
 $dist = Join-Path $PSScriptRoot 'dist'
 $cli = Get-ChildItem -LiteralPath $dist -Filter 'BlockSync-CLI*.exe' -ErrorAction SilentlyContinue |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1

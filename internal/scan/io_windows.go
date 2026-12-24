@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -95,37 +96,53 @@ func runIO(ctx context.Context, op func() error) error {
 	}
 	defer syscall.CloseHandle(syscall.Handle(th))
 
-	stop := make(chan struct{})
-	triggered := make(chan bool, 1)
-	watcherDone := make(chan struct{})
-	go func() {
-		defer close(watcherDone)
-		timer := time.NewTimer(ioTimeout)
-		defer timer.Stop()
-		select {
-		case <-stop:
-		case <-ctx.Done():
-			procCancelSyncIO.Call(th)
-			triggered <- false
-		case <-timer.C:
-			procCancelSyncIO.Call(th)
-			triggered <- true
+	var (
+		mu        sync.Mutex
+		callbacks sync.WaitGroup
+		finished  bool
+		timedOut  bool
+		canceled  bool
+	)
+	trigger := func(timeout bool) {
+		mu.Lock()
+		if finished {
+			mu.Unlock()
+			return
 		}
-	}()
-	opErr := op()
-	close(stop)
-	// 必须等看门狗退出后再解锁线程，避免它去取消该线程上后续的其他 I/O
-	<-watcherDone
-	select {
-	case isTimeout := <-triggered:
-		if isTimeout {
-			if opErr == nil {
-				return nil
-			}
-			return stalledError()
+		callbacks.Add(1)
+		mu.Unlock()
+		defer callbacks.Done()
+		mu.Lock()
+		if finished {
+			mu.Unlock()
+			return
 		}
-		return ctx.Err()
-	default:
-		return opErr
+		if timeout {
+			timedOut = true
+		} else {
+			canceled = true
+		}
+		mu.Unlock()
+		procCancelSyncIO.Call(th)
 	}
+	timer := time.AfterFunc(ioTimeout, func() { trigger(true) })
+	stopCtx := context.AfterFunc(ctx, func() { trigger(false) })
+	opErr := op()
+	mu.Lock()
+	finished = true
+	mu.Unlock()
+	timer.Stop()
+	stopCtx()
+	// 必须等取消回调退出后再解锁线程，避免它中断该线程上的后续 I/O。
+	callbacks.Wait()
+	if timedOut {
+		if opErr == nil {
+			return nil
+		}
+		return stalledError()
+	}
+	if canceled {
+		return ctx.Err()
+	}
+	return opErr
 }
